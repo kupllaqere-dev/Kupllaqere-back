@@ -15,6 +15,14 @@ const creatorRoutes = require("./routes/creator");
 const storeRoutes = require("./routes/store");
 const guestBookRoutes = require("./routes/guestbook");
 const { router: guestbookStickerRoutes, VALID_ASSET_IDS: STICKER_ASSET_IDS, MAX_STICKERS } = require("./routes/guestbook-stickers");
+const platformForumRoutes = require("./platform/routes/forum");
+const platformPlayersRoutes = require("./platform/routes/players");
+const platformNewsRoutes = require("./platform/routes/news");
+const platformCompetitionsRoutes = require("./platform/routes/competitions");
+const platformSupportRoutes = require("./platform/routes/support");
+const platformNotificationsRoutes = require("./platform/routes/notifications");
+const platformCodesRoutes       = require("./platform/routes/codes");
+const platformDailyRewardRoutes = require("./platform/routes/daily-reward");
 const supabase = require("./lib/supabase");
 const { CATEGORY_SUBCATEGORIES } = require("./lib/categories");
 const online = require("./lib/online");
@@ -89,6 +97,9 @@ const players = new Map();
 // userId -> Set<socketId>
 const userIdToSocketIds = new Map();
 
+// socketId → opponentSocketId for in-progress chess games
+const activeChessGames = new Map();
+
 function addUserSocket(userId, socketId) {
   if (!userId) return false;
   const key = String(userId);
@@ -121,6 +132,51 @@ function socketsForUser(userId) {
   return set ? Array.from(set) : [];
 }
 
+// Settle a chess game: winner gets +30, loser gets -30 (floor 0). Records game history.
+// loserUserIdOverride is used when the loser's socket is already gone (disconnect).
+async function resolveChessGame(winnerSocketId, loserSocketId, endedBy, loserUserIdOverride = null) {
+  // Node is single-threaded; this delete acts as an atomic lock against double-processing
+  if (!activeChessGames.has(winnerSocketId) && !activeChessGames.has(loserSocketId)) return;
+  activeChessGames.delete(winnerSocketId);
+  activeChessGames.delete(loserSocketId);
+
+  const winner   = players.get(winnerSocketId);
+  const loser    = players.get(loserSocketId);
+  const winnerId = winner?.userId ?? null;
+  const loserId  = loser?.userId  ?? loserUserIdOverride ?? null;
+
+  try {
+    await supabase.rpc("update_chess_ratings", {
+      p_winner_id: winnerId,
+      p_loser_id:  loserId,
+      p_is_draw:   false,
+      p_ended_by:  endedBy,
+    });
+    for (const uid of [winnerId, loserId]) {
+      if (!uid) continue;
+      const { data } = await supabase.from("profiles").select("chess_rating").eq("id", uid).single();
+      if (data) {
+        for (const sid of socketsForUser(uid)) io.to(sid).emit("chess:rating", { rating: data.chess_rating });
+      }
+    }
+  } catch (err) {
+    console.error("Chess rating update failed:", err);
+  }
+}
+
+// Draws just record the game; no rating changes.
+async function resolveChessDraw(socketIdA, socketIdB) {
+  if (!activeChessGames.has(socketIdA) && !activeChessGames.has(socketIdB)) return;
+  activeChessGames.delete(socketIdA);
+  activeChessGames.delete(socketIdB);
+
+  try {
+    await supabase.from("chess_games").insert({ winner_id: null, loser_id: null, is_draw: true, ended_by: "draw" });
+  } catch (err) {
+    console.error("Chess draw record failed:", err);
+  }
+}
+
 const chatHistory = [];
 const MAX_CHAT_HISTORY = 50;
 
@@ -140,6 +196,14 @@ app.use("/api/creator", creatorRoutes);
 app.use("/api/store", storeRoutes);
 app.use("/api/guestbook", guestBookRoutes);
 app.use("/api/guestbook-stickers", guestbookStickerRoutes);
+app.use("/api/platform/forum", platformForumRoutes);
+app.use("/api/platform/players", platformPlayersRoutes);
+app.use("/api/platform/news", platformNewsRoutes);
+app.use("/api/platform/competitions", platformCompetitionsRoutes);
+app.use("/api/platform/support", platformSupportRoutes);
+app.use("/api/platform/notifications", platformNotificationsRoutes);
+app.use("/api/platform/codes",        platformCodesRoutes);
+app.use("/api/platform/daily-reward", platformDailyRewardRoutes);
 
 app.get("/", (req, res) => {
   res.json({ status: "ok", players: players.size });
@@ -165,7 +229,7 @@ io.on("connection", (socket) => {
       try {
         const { data: profile } = await supabase
           .from("profiles")
-          .select("id, gender, bio, selected_badge, presence_status")
+          .select("id, gender, bio, selected_badge, presence_status, chess_rating")
           .eq("id", data.userId)
           .single();
 
@@ -174,6 +238,7 @@ io.on("connection", (socket) => {
           player.gender        = profile.gender || player.gender;
           player.bio           = profile.bio || "";
           player.selectedBadge = profile.selected_badge || null;
+          socket.emit("chess:rating", { rating: profile.chess_rating ?? 1000 });
 
           // Load manual status before computing effective status
           online.setManualStatus(data.userId, profile.presence_status || "online");
@@ -335,6 +400,8 @@ io.on("connection", (socket) => {
       accepterSocketId: socket.id,
       accepter: { name: sender?.name || "Player", gender: sender?.gender || "female", outfit: sender?.outfit || {} },
     });
+    activeChessGames.set(socket.id, inviterSocketId);
+    activeChessGames.set(inviterSocketId, socket.id);
   });
 
   socket.on("chess:move", ({ opponentSocketId, from, to, promotion }) => {
@@ -347,6 +414,15 @@ io.on("connection", (socket) => {
     const opponentSocket = io.sockets.sockets.get(opponentSocketId);
     if (!opponentSocket) return;
     opponentSocket.emit("chess:resign:received", {});
+    void resolveChessGame(opponentSocketId, socket.id, "resignation");
+  });
+
+  socket.on("chess:game_over", ({ opponentSocketId, result }) => {
+    if (result === "win") {
+      void resolveChessGame(socket.id, opponentSocketId, "checkmate");
+    } else if (result === "draw") {
+      void resolveChessDraw(socket.id, opponentSocketId);
+    }
   });
 
   // ── Guestbook stickers ──────────────────────────────────────────────────
@@ -518,6 +594,11 @@ io.on("connection", (socket) => {
           })();
         }
       }
+      const chessOpponentId = activeChessGames.get(socket.id);
+      if (chessOpponentId) {
+        void resolveChessGame(chessOpponentId, socket.id, "disconnect", player.userId);
+      }
+
       socket.broadcast.emit("player:left", { id: socket.id });
     }
 

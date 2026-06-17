@@ -248,7 +248,7 @@ router.get("/user", auth, async (req, res) => {
 
     const { data: user } = await supabase
       .from("profiles")
-      .select("id, name, gender, bio, selected_badge")
+      .select("id, name, gender, bio, selected_badge, popularity")
       .ilike("name", name)
       .maybeSingle();
 
@@ -292,6 +292,7 @@ router.get("/user", auth, async (req, res) => {
         gender:       user.gender,
         bio:          user.bio || "",
         selectedBadge: user.selected_badge || null,
+        popularity:   user.popularity ?? 0,
         outfit,
         soulMate,
       },

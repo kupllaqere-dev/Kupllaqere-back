@@ -1,6 +1,7 @@
 const express = require("express");
 const supabase = require("../lib/supabase");
 const online   = require("../lib/online");
+const auth     = require("../middleware/auth");
 
 const router = express.Router();
 
@@ -93,6 +94,43 @@ router.get("/:id/profile-view", async (req, res) => {
     });
   } catch (err) {
     console.error("Profile view fetch error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// GET /api/users/:id/like-state — returns whether the current user has liked this profile + current popularity
+router.get("/:id/like-state", auth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const [{ data: profile }, { data: like }] = await Promise.all([
+      supabase.from("profiles").select("popularity").eq("id", id).maybeSingle(),
+      supabase.from("profile_likes")
+        .select("id")
+        .eq("liker_id", req.userId)
+        .eq("liked_id", id)
+        .maybeSingle(),
+    ]);
+    res.json({ liked: !!like, popularity: profile?.popularity ?? 0 });
+  } catch (err) {
+    console.error("Like-state fetch error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// POST /api/users/:id/like — toggle like on/off; returns { liked, popularity }
+router.post("/:id/like", auth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (id === req.userId) return res.status(400).json({ message: "Cannot like your own profile." });
+
+    const { data, error } = await supabase.rpc("toggle_profile_like", {
+      p_liker_id: req.userId,
+      p_liked_id: id,
+    });
+    if (error) throw error;
+    res.json(data);
+  } catch (err) {
+    console.error("Like toggle error:", err);
     res.status(500).json({ message: "Server error." });
   }
 });
