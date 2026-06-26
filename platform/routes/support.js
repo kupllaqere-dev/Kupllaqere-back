@@ -2,6 +2,11 @@ const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const auth = require('../../middleware/auth');
 const supabase = require('../../lib/supabase');
+const sanitizeHtml = require('sanitize-html');
+
+function strip(str) {
+  return sanitizeHtml(str, { allowedTags: [], allowedAttributes: {} });
+}
 
 const router = express.Router();
 
@@ -51,7 +56,7 @@ router.post('/tickets', auth, async (req, res) => {
         platform_username: profile?.platform_username || profile?.name || null,
         user_email:        authUser?.user?.email || null,
         category,
-        message:           message.trim().slice(0, 2000),
+        message:           strip(message).trim().slice(0, 2000),
         status:            'open',
       })
       .select()
@@ -106,7 +111,7 @@ router.post('/tickets/:id/reply', auth, requireAdmin, async (req, res) => {
     const { data, error } = await supabase
       .from('support_tickets')
       .update({
-        admin_reply: message.trim().slice(0, 5000),
+        admin_reply: strip(message).trim().slice(0, 5000),
         updated_at:  new Date().toISOString(),
       })
       .eq('id', req.params.id)

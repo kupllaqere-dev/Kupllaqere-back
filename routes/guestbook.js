@@ -1,6 +1,11 @@
 const express = require("express");
 const auth = require("../middleware/auth");
 const supabase = require("../lib/supabase");
+const sanitizeHtml = require("sanitize-html");
+
+function strip(str) {
+  return sanitizeHtml(str, { allowedTags: [], allowedAttributes: {} });
+}
 
 const router = express.Router();
 
@@ -69,7 +74,7 @@ router.post("/:userId", auth, async (req, res) => {
         profile_user_id: userId,
         author_id:       req.userId,
         author_name:     author.name,
-        message:         message.trim(),
+        message:         strip(message).trim(),
       })
       .select()
       .single();
