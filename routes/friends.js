@@ -82,14 +82,14 @@ router.get("/", auth, async (req, res) => {
     if (allIds.length) {
       const { data: profiles } = await supabase
         .from("profiles")
-        .select("id, name, gender")
+        .select("id, name, gender, level")
         .in("id", allIds);
       for (const p of profiles || []) profileMap[p.id] = p;
     }
 
     const toEntry = (id) => {
       const p = profileMap[id] || {};
-      return { id, name: p.name, gender: p.gender };
+      return { id, name: p.name, gender: p.gender, level: p.level || 1 };
     };
 
     res.json({
