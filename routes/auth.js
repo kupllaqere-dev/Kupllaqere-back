@@ -6,6 +6,11 @@ const auth = require("../middleware/auth");
 
 const router = express.Router();
 
+// Confirmation emails point back at the game's /auth/callback screen, which
+// redeems the link and drops the player into the world (see fv-game/src/auth).
+const GAME_URL = process.env.GAME_URL || "http://localhost:5173";
+const authCallbackUrl = (type) => `${GAME_URL}/auth/callback?type=${type}`;
+
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
@@ -70,6 +75,7 @@ router.post("/register", registerLimiter, async (req, res) => {
     const { data, error } = await supabase.auth.signUp({
       email: email.toLowerCase(),
       password,
+      options: { emailRedirectTo: authCallbackUrl("signup") },
     });
 
     if (error) {
