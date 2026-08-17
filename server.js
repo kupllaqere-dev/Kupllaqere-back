@@ -29,6 +29,28 @@ const online = require("./lib/online");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// ── Maps ───────────────────────────────────────────────────────────────────
+// Each map is its own socket.io room: presence, movement, outfits and chat are
+// only ever broadcast to the room the sender is standing in. Must stay in sync
+// with the client's MAPS registry (fv-game/src/game/MapManager.js).
+const MAP_IDS = ["garden", "plaza", "beach", "ruins"];
+const DEFAULT_MAP = "garden";
+
+function normalizeMap(value) {
+  return MAP_IDS.includes(value) ? value : DEFAULT_MAP;
+}
+
+function mapRoom(mapId) {
+  return `map:${mapId}`;
+}
+
+/** Every player currently standing in `mapId`. */
+function playersInMap(mapId) {
+  const list = [];
+  for (const p of players.values()) if (p.map === mapId) list.push(p);
+  return list;
+}
+
 // Skin tint is a plain "#rrggbb"; anything else means "use the base's own tone".
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 function normalizeSkinColor(value) {
@@ -185,7 +207,8 @@ async function resolveChessDraw(socketIdA, socketIdB) {
   }
 }
 
-const chatHistory = [];
+// Chat is scoped to the map you're in, so history is kept per map.
+const chatHistory = new Map(MAP_IDS.map((id) => [id, []]));
 const MAX_CHAT_HISTORY = 50;
 
 app.locals.io = io;
@@ -230,6 +253,7 @@ io.on("connection", (socket) => {
       gender:        data.gender === "male" ? "male" : "female",
       bio:           "",
       selectedBadge: null,
+      map:           normalizeMap(data.map),
       x:             typeof data.x === "number" ? data.x : null,
       y:             typeof data.y === "number" ? data.y : null,
     };
@@ -319,11 +343,36 @@ io.on("connection", (socket) => {
     }
 
     players.set(socket.id, player);
+    socket.join(mapRoom(player.map));
 
-    socket.emit("game:state", { you: player, players: Array.from(players.values()) });
-    socket.broadcast.emit("player:joined", player);
+    socket.emit("game:state", { you: player, map: player.map, players: playersInMap(player.map) });
+    socket.to(mapRoom(player.map)).emit("player:joined", player);
 
-    console.log(`${player.name} joined (${players.size} players online)`);
+    console.log(`${player.name} joined ${player.map} (${players.size} players online)`);
+  });
+
+  // Teleport between maps: leave the old room, join the new one, and let both
+  // sides' occupants update their rosters.
+  socket.on("player:map", (data) => {
+    const player = players.get(socket.id);
+    if (!player) return;
+
+    const nextMap = normalizeMap(data?.map);
+    if (nextMap === player.map) return;
+
+    const prevMap = player.map;
+    socket.leave(mapRoom(prevMap));
+    socket.to(mapRoom(prevMap)).emit("player:left", { id: socket.id });
+
+    player.map = nextMap;
+    if (typeof data?.x === "number") player.x = data.x;
+    if (typeof data?.y === "number") player.y = data.y;
+
+    socket.join(mapRoom(nextMap));
+    socket.emit("map:changed", { map: nextMap, players: playersInMap(nextMap) });
+    socket.to(mapRoom(nextMap)).emit("player:joined", player);
+
+    console.log(`${player.name} moved ${prevMap} -> ${nextMap}`);
   });
 
   socket.on("player:move", (data) => {
@@ -331,7 +380,7 @@ io.on("connection", (socket) => {
     if (!player) return;
     player.x = data.x;
     player.y = data.y;
-    socket.broadcast.emit("player:move", { id: socket.id, x: data.x, y: data.y, anim: data.anim, frame: data.frame, t: data.t });
+    socket.to(mapRoom(player.map)).emit("player:move", { id: socket.id, x: data.x, y: data.y, anim: data.anim, frame: data.frame, t: data.t });
   });
 
   socket.on("player:outfit", (data) => {
@@ -339,7 +388,7 @@ io.on("connection", (socket) => {
     if (!player) return;
     player.outfit = data.outfit || {};
     if (data.skinColor !== undefined) player.skinColor = normalizeSkinColor(data.skinColor);
-    socket.broadcast.emit("player:outfit", {
+    socket.to(mapRoom(player.map)).emit("player:outfit", {
       id: socket.id,
       outfit: player.outfit,
       skinColor: player.skinColor,
@@ -347,7 +396,8 @@ io.on("connection", (socket) => {
   });
 
   socket.on("chat:history", () => {
-    socket.emit("chat:history", chatHistory);
+    const player = players.get(socket.id);
+    socket.emit("chat:history", chatHistory.get(player?.map || DEFAULT_MAP) || []);
   });
 
   socket.on("chat:message", (data) => {
@@ -363,9 +413,12 @@ io.on("connection", (socket) => {
       timestamp: Date.now(),
     };
 
-    chatHistory.push(message);
-    if (chatHistory.length > MAX_CHAT_HISTORY) chatHistory.shift();
-    io.emit("chat:message", message);
+    const history = chatHistory.get(player.map);
+    if (history) {
+      history.push(message);
+      if (history.length > MAX_CHAT_HISTORY) history.shift();
+    }
+    io.to(mapRoom(player.map)).emit("chat:message", message);
   });
 
   socket.on("chat:whisper", (data) => {
@@ -616,7 +669,7 @@ io.on("connection", (socket) => {
         void resolveChessGame(chessOpponentId, socket.id, "disconnect", player.userId);
       }
 
-      socket.broadcast.emit("player:left", { id: socket.id });
+      socket.to(mapRoom(player.map)).emit("player:left", { id: socket.id });
     }
 
     console.log(`${player?.name || "Unknown"} disconnected (${players.size} players online)`);
