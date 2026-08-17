@@ -19,6 +19,15 @@ function isPng(buffer) {
   return buffer.length >= 8 && buffer.subarray(0, 8).equals(PNG_MAGIC);
 }
 
+// Skin tint is a plain "#rrggbb"; anything else (including null) means
+// "use the character base's own tone".
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+function normalizeSkinColor(value) {
+  if (typeof value !== "string") return null;
+  const hex = value.trim().toLowerCase();
+  return HEX_COLOR.test(hex) ? hex : null;
+}
+
 // POST /api/items/upload
 router.post("/upload", auth, upload.single("image"), async (req, res) => {
   try {
@@ -104,6 +113,12 @@ router.get("/outfit", auth, async (req, res) => {
       .eq("user_id", req.userId);
     if (error) throw error;
 
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("skin_color")
+      .eq("id", req.userId)
+      .maybeSingle();
+
     const outfit = {};
     if (equippedRows && equippedRows.length > 0) {
       const itemIds = equippedRows.map((r) => r.item_id);
@@ -118,7 +133,7 @@ router.get("/outfit", auth, async (req, res) => {
       }
     }
 
-    res.json({ outfit });
+    res.json({ outfit, skinColor: profile?.skin_color || null });
   } catch (err) {
     console.error("Get outfit error:", err);
     res.status(500).json({ message: "Server error." });
@@ -128,9 +143,12 @@ router.get("/outfit", auth, async (req, res) => {
 // PUT /api/items/outfit — equip outfit
 router.put("/outfit", auth, async (req, res) => {
   try {
-    const { outfit } = req.body;
+    const { outfit, skinColor } = req.body;
     if (!outfit || typeof outfit !== "object") {
       return res.status(400).json({ message: "outfit object is required." });
+    }
+    if (skinColor !== undefined && skinColor !== null && !normalizeSkinColor(skinColor)) {
+      return res.status(400).json({ message: "skinColor must be a #rrggbb string." });
     }
 
     const itemEntries = [];
@@ -170,6 +188,14 @@ router.put("/outfit", auth, async (req, res) => {
       }));
       const { error: insertErr } = await supabase.from("equipped_items").insert(rows);
       if (insertErr) throw insertErr;
+    }
+
+    if (skinColor !== undefined) {
+      const { error: skinErr } = await supabase
+        .from("profiles")
+        .update({ skin_color: normalizeSkinColor(skinColor) })
+        .eq("id", req.userId);
+      if (skinErr) throw skinErr;
     }
 
     res.json({ success: true });

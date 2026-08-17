@@ -10,7 +10,7 @@ router.get("/appearance/:name", async (req, res) => {
   try {
     const { data: user, error } = await supabase
       .from("profiles")
-      .select("id, gender")
+      .select("id, gender, skin_color")
       .ilike("name", req.params.name)
       .maybeSingle();
 
@@ -36,7 +36,7 @@ router.get("/appearance/:name", async (req, res) => {
       }
     }
 
-    res.json({ gender: user.gender, outfit });
+    res.json({ gender: user.gender, skinColor: user.skin_color || null, outfit });
   } catch (err) {
     console.error("Appearance lookup error:", err);
     res.status(500).json({ message: "Server error." });

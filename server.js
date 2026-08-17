@@ -29,6 +29,14 @@ const online = require("./lib/online");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Skin tint is a plain "#rrggbb"; anything else means "use the base's own tone".
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+function normalizeSkinColor(value) {
+  if (typeof value !== "string") return null;
+  const hex = value.trim().toLowerCase();
+  return HEX_COLOR.test(hex) ? hex : null;
+}
+
 // Build full outfit object from equipped_items table
 async function buildOutfit(userId) {
   const outfit = {};
@@ -218,6 +226,7 @@ io.on("connection", (socket) => {
       userId:        data.userId || null,
       name:          data.name || "Anonymous",
       outfit:        {},
+      skinColor:     null,
       gender:        data.gender === "male" ? "male" : "female",
       bio:           "",
       selectedBadge: null,
@@ -229,12 +238,13 @@ io.on("connection", (socket) => {
       try {
         const { data: profile } = await supabase
           .from("profiles")
-          .select("id, gender, bio, selected_badge, presence_status, chess_rating")
+          .select("id, gender, bio, selected_badge, presence_status, chess_rating, skin_color")
           .eq("id", data.userId)
           .single();
 
         if (profile) {
           player.outfit        = await buildOutfit(data.userId);
+          player.skinColor     = profile.skin_color || null;
           player.gender        = profile.gender || player.gender;
           player.bio           = profile.bio || "";
           player.selectedBadge = profile.selected_badge || null;
@@ -270,13 +280,14 @@ io.on("connection", (socket) => {
           if (onlineFriendIds.length) {
             const { data: friendProfiles } = await supabase
               .from("profiles")
-              .select("id, name, gender")
+              .select("id, name, gender, skin_color")
               .in("id", onlineFriendIds);
             const friendOutfits = await buildOutfitsBatch(onlineFriendIds);
             onlineFriendSummaries = (friendProfiles || []).map((f) => ({
               id:     f.id,
               name:   f.name,
               gender: f.gender,
+              skinColor: f.skin_color || null,
               outfit: friendOutfits[f.id] || {},
               status: online.getEffectiveStatus(f.id),
             }));
@@ -289,6 +300,7 @@ io.on("connection", (socket) => {
               id:     profile.id,
               name:   data.name || "",
               gender: profile.gender,
+              skinColor: player.skinColor,
               outfit: player.outfit,
               status: effectiveStatus,
             };
@@ -326,7 +338,12 @@ io.on("connection", (socket) => {
     const player = players.get(socket.id);
     if (!player) return;
     player.outfit = data.outfit || {};
-    socket.broadcast.emit("player:outfit", { id: socket.id, outfit: player.outfit });
+    if (data.skinColor !== undefined) player.skinColor = normalizeSkinColor(data.skinColor);
+    socket.broadcast.emit("player:outfit", {
+      id: socket.id,
+      outfit: player.outfit,
+      skinColor: player.skinColor,
+    });
   });
 
   socket.on("chat:history", () => {
@@ -381,7 +398,7 @@ io.on("connection", (socket) => {
     if (!targetSocket) return;
     targetSocket.emit("chess:invite:received", {
       inviterSocketId: socket.id,
-      inviter: { name: sender.name, gender: sender.gender, outfit: sender.outfit },
+      inviter: { name: sender.name, gender: sender.gender, skinColor: sender.skinColor, outfit: sender.outfit },
     });
   });
 
@@ -398,7 +415,7 @@ io.on("connection", (socket) => {
     if (!inviterSocket) return;
     inviterSocket.emit("chess:accept:received", {
       accepterSocketId: socket.id,
-      accepter: { name: sender?.name || "Player", gender: sender?.gender || "female", outfit: sender?.outfit || {} },
+      accepter: { name: sender?.name || "Player", gender: sender?.gender || "female", skinColor: sender?.skinColor || null, outfit: sender?.outfit || {} },
     });
     activeChessGames.set(socket.id, inviterSocketId);
     activeChessGames.set(inviterSocketId, socket.id);

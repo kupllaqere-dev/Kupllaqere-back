@@ -8,8 +8,23 @@ const router = express.Router();
 
 // Confirmation emails point back at the game's /auth/callback screen, which
 // redeems the link and drops the player into the world (see fv-game/src/auth).
-const GAME_URL = process.env.GAME_URL || "http://localhost:5173";
-const authCallbackUrl = (type) => `${GAME_URL}/auth/callback?type=${type}`;
+//
+// Dev and production serve the game from different origins, so the link is
+// built from the origin the request actually came from — but only if it is one
+// we know about, otherwise anyone could point our confirmation emails at their
+// own site. GAME_URL is a comma-separated list of allowed origins; the first
+// one is the fallback for requests that arrive without an Origin header.
+// Whatever ends up here must also be listed under Supabase's Redirect URLs.
+const GAME_ORIGINS = (process.env.GAME_URL || "http://localhost:5173")
+  .split(",")
+  .map((url) => url.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
+const authCallbackUrl = (req, type) => {
+  const origin = (req.get("origin") || "").replace(/\/+$/, "");
+  const base = GAME_ORIGINS.includes(origin) ? origin : GAME_ORIGINS[0];
+  return `${base}/auth/callback?type=${type}`;
+};
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -75,7 +90,7 @@ router.post("/register", registerLimiter, async (req, res) => {
     const { data, error } = await supabase.auth.signUp({
       email: email.toLowerCase(),
       password,
-      options: { emailRedirectTo: authCallbackUrl("signup") },
+      options: { emailRedirectTo: authCallbackUrl(req, "signup") },
     });
 
     if (error) {
