@@ -244,6 +244,57 @@ router.post("/setup", auth, async (req, res) => {
 });
 
 
+// ── Change display name ───────────────────────────────────
+// Applies immediately — no confirmation step and no cooldown for now.
+const NAME_MAX = 20;
+
+router.patch("/name", auth, async (req, res) => {
+  try {
+    const { name } = req.body;
+    if (typeof name !== "string") return res.status(400).json({ message: "Name must be a string." });
+    const trimmed = name.trim();
+    if (!trimmed) return res.status(400).json({ message: "Name is required." });
+    if (trimmed.length > NAME_MAX) {
+      return res.status(400).json({ message: `Name must be ${NAME_MAX} characters or fewer.` });
+    }
+
+    // Names are how players find each other (GET /user, whispers, mail), so
+    // they have to stay unique. There is no DB constraint yet, so check here.
+    // `%` and `_` are wildcards to ilike — escape them or "a%" matches everyone.
+    const { data: taken } = await supabase
+      .from("profiles")
+      .select("id")
+      .ilike("name", trimmed.replace(/[\\%_]/g, "\\$&"))
+      .neq("id", req.userId)
+      .limit(1);
+    if (taken?.length) return res.status(409).json({ message: "That name is already taken." });
+
+    const { data: profile, error } = await supabase
+      .from("profiles")
+      .update({ name: trimmed })
+      .eq("id", req.userId)
+      .select("id, name")
+      .single();
+    if (error || !profile) return res.status(404).json({ message: "User not found." });
+
+    // Keep the live world in sync: the in-memory row is what new joiners get in
+    // the online list, and the event refreshes nameplates already on screen.
+    const players = req.app.locals.players;
+    if (players) {
+      for (const p of players.values()) {
+        if (p.userId !== req.userId) continue;
+        p.name = trimmed;
+        req.app.locals.io?.emit("player:name", { id: p.id, userId: req.userId, name: trimmed });
+      }
+    }
+
+    res.json({ name: trimmed });
+  } catch (err) {
+    console.error("Name update error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
 function extractOutfitShallow(customization) {
   const outfit = {};
   if (!customization) return outfit;
