@@ -89,7 +89,7 @@ router.get("/players", async (req, res) => {
 
     let query = supabase
       .from("profiles")
-      .select("id, name, email, gender, role, roles, is_banned, is_guest, coins, gems, created_at, selected_badge", { count: "exact" })
+      .select("id, name, email, gender, role, roles, is_banned, coins, gems, created_at, selected_badge", { count: "exact" })
       .order("created_at", { ascending: false })
       .range((page - 1) * limit, page * limit - 1);
 

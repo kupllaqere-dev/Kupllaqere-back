@@ -14,6 +14,9 @@ const adminRoutes = require("./routes/admin");
 const creatorRoutes = require("./routes/creator");
 const storeRoutes = require("./routes/store");
 const guestBookRoutes = require("./routes/guestbook");
+const seedRoutes = require("./routes/seeds");
+const consumableRoutes = require("./routes/consumables");
+const farmRoutes = require("./routes/farm");
 const { router: guestbookStickerRoutes, VALID_ASSET_IDS: STICKER_ASSET_IDS, MAX_STICKERS } = require("./routes/guestbook-stickers");
 const platformForumRoutes = require("./platform/routes/forum");
 const platformPlayersRoutes = require("./platform/routes/players");
@@ -26,6 +29,8 @@ const platformDailyRewardRoutes = require("./platform/routes/daily-reward");
 const supabase = require("./lib/supabase");
 const { CATEGORY_SUBCATEGORIES } = require("./lib/categories");
 const online = require("./lib/online");
+const { SeedSpawner } = require("./lib/seedSpawner");
+const { grantSeed } = require("./lib/seedInventory");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -33,21 +38,44 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // Each map is its own socket.io room: presence, movement, outfits and chat are
 // only ever broadcast to the room the sender is standing in. Must stay in sync
 // with the client's MAPS registry (fv-game/src/game/MapManager.js).
-const MAP_IDS = ["garden", "plaza", "beach", "ruins"];
+const MAP_IDS = ["garden", "plaza", "beach", "pool", "ruins", "castle", "graveyard", "farm"];
 const DEFAULT_MAP = "garden";
+// The map seeds drop in. They are sown in the Farm's planter.
+const SEED_MAP = "garden";
 
 function normalizeMap(value) {
   return MAP_IDS.includes(value) ? value : DEFAULT_MAP;
 }
 
-function mapRoom(mapId) {
-  return `map:${mapId}`;
+// Maps nobody shares. A farm belongs to the player standing in it, so its room
+// is keyed by owner: you get your own crops, your own plot state and your own
+// quiet. Drop a map from this set to make it communal again.
+const PRIVATE_MAPS = new Set(["farm"]);
+
+function mapRoom(mapId, ownerKey) {
+  return PRIVATE_MAPS.has(mapId) ? `map:${mapId}:${ownerKey}` : `map:${mapId}`;
 }
 
-/** Every player currently standing in `mapId`. */
+/**
+ * The room a player is in. Signed-out players still get a farm to themselves —
+ * keyed by socket, since there's no account to key it to.
+ */
+function roomOf(player) {
+  return mapRoom(player.map, player.userId || `anon:${player.id}`);
+}
+
+/** Every player currently standing in `mapId`, across all of its rooms. */
 function playersInMap(mapId) {
   const list = [];
   for (const p of players.values()) if (p.map === mapId) list.push(p);
+  return list;
+}
+
+/** Every player who can see what `player` sees. */
+function playersWith(player) {
+  const room = roomOf(player);
+  const list = [];
+  for (const p of players.values()) if (roomOf(p) === room) list.push(p);
   return list;
 }
 
@@ -207,9 +235,42 @@ async function resolveChessDraw(socketIdA, socketIdB) {
   }
 }
 
-// Chat is scoped to the map you're in, so history is kept per map.
-const chatHistory = new Map(MAP_IDS.map((id) => [id, []]));
+// Seed drops for the Garden. Server-owned so every player standing there sees
+// the same seeds, and only the first to click one gets it.
+const seedSpawner = new SeedSpawner(io, {
+  room: mapRoom(SEED_MAP),
+  isOccupied: () => playersInMap(SEED_MAP).length > 0,
+}).start();
+
+/** Sends the current Garden drops to one socket, or clears them if it left. */
+function sendSeedState(socket, mapId) {
+  socket.emit("seeds:state", { seeds: mapId === SEED_MAP ? seedSpawner.list() : [] });
+}
+
+// Chat is scoped to the room you're in, so history is kept per room — a shared
+// map has one, and each private farm has its own.
+const chatHistory = new Map();
 const MAX_CHAT_HISTORY = 50;
+
+/**
+ * Drops the chat backlog for a room once the last occupant leaves. Private
+ * farms are created per player, so without this their histories would pile up
+ * for the life of the process.
+ */
+function forgetIfEmpty(room) {
+  if (!room.startsWith("map:farm:")) return;
+  for (const p of players.values()) if (roomOf(p) === room) return;
+  chatHistory.delete(room);
+}
+
+function historyFor(room) {
+  let list = chatHistory.get(room);
+  if (!list) {
+    list = [];
+    chatHistory.set(room, list);
+  }
+  return list;
+}
 
 app.locals.io = io;
 app.locals.socketsForUser = socketsForUser;
@@ -226,6 +287,9 @@ app.use("/api/admin", adminRoutes);
 app.use("/api/creator", creatorRoutes);
 app.use("/api/store", storeRoutes);
 app.use("/api/guestbook", guestBookRoutes);
+app.use("/api/seeds", seedRoutes);
+app.use("/api/consumables", consumableRoutes);
+app.use("/api/farm", farmRoutes);
 app.use("/api/guestbook-stickers", guestbookStickerRoutes);
 app.use("/api/platform/forum", platformForumRoutes);
 app.use("/api/platform/players", platformPlayersRoutes);
@@ -343,10 +407,11 @@ io.on("connection", (socket) => {
     }
 
     players.set(socket.id, player);
-    socket.join(mapRoom(player.map));
+    socket.join(roomOf(player));
 
-    socket.emit("game:state", { you: player, map: player.map, players: playersInMap(player.map) });
-    socket.to(mapRoom(player.map)).emit("player:joined", player);
+    socket.emit("game:state", { you: player, map: player.map, players: playersWith(player) });
+    socket.to(roomOf(player)).emit("player:joined", player);
+    sendSeedState(socket, player.map);
 
     console.log(`${player.name} joined ${player.map} (${players.size} players online)`);
   });
@@ -361,16 +426,19 @@ io.on("connection", (socket) => {
     if (nextMap === player.map) return;
 
     const prevMap = player.map;
-    socket.leave(mapRoom(prevMap));
-    socket.to(mapRoom(prevMap)).emit("player:left", { id: socket.id });
+    const prevRoom = roomOf(player);
+    socket.leave(prevRoom);
+    socket.to(prevRoom).emit("player:left", { id: socket.id });
+    forgetIfEmpty(prevRoom);
 
     player.map = nextMap;
     if (typeof data?.x === "number") player.x = data.x;
     if (typeof data?.y === "number") player.y = data.y;
 
-    socket.join(mapRoom(nextMap));
-    socket.emit("map:changed", { map: nextMap, players: playersInMap(nextMap) });
-    socket.to(mapRoom(nextMap)).emit("player:joined", player);
+    socket.join(roomOf(player));
+    socket.emit("map:changed", { map: nextMap, players: playersWith(player) });
+    socket.to(roomOf(player)).emit("player:joined", player);
+    sendSeedState(socket, nextMap);
 
     console.log(`${player.name} moved ${prevMap} -> ${nextMap}`);
   });
@@ -380,7 +448,7 @@ io.on("connection", (socket) => {
     if (!player) return;
     player.x = data.x;
     player.y = data.y;
-    socket.to(mapRoom(player.map)).emit("player:move", { id: socket.id, x: data.x, y: data.y, anim: data.anim, frame: data.frame, t: data.t });
+    socket.to(roomOf(player)).emit("player:move", { id: socket.id, x: data.x, y: data.y, anim: data.anim, frame: data.frame, t: data.t });
   });
 
   socket.on("player:outfit", (data) => {
@@ -388,7 +456,7 @@ io.on("connection", (socket) => {
     if (!player) return;
     player.outfit = data.outfit || {};
     if (data.skinColor !== undefined) player.skinColor = normalizeSkinColor(data.skinColor);
-    socket.to(mapRoom(player.map)).emit("player:outfit", {
+    socket.to(roomOf(player)).emit("player:outfit", {
       id: socket.id,
       outfit: player.outfit,
       skinColor: player.skinColor,
@@ -397,7 +465,7 @@ io.on("connection", (socket) => {
 
   socket.on("chat:history", () => {
     const player = players.get(socket.id);
-    socket.emit("chat:history", chatHistory.get(player?.map || DEFAULT_MAP) || []);
+    socket.emit("chat:history", player ? historyFor(roomOf(player)) : []);
   });
 
   socket.on("chat:message", (data) => {
@@ -413,12 +481,12 @@ io.on("connection", (socket) => {
       timestamp: Date.now(),
     };
 
-    const history = chatHistory.get(player.map);
+    const history = historyFor(roomOf(player));
     if (history) {
       history.push(message);
       if (history.length > MAX_CHAT_HISTORY) history.shift();
     }
-    io.to(mapRoom(player.map)).emit("chat:message", message);
+    io.to(roomOf(player)).emit("chat:message", message);
   });
 
   socket.on("chat:whisper", (data) => {
@@ -496,6 +564,43 @@ io.on("connection", (socket) => {
   });
 
   // ── Guestbook stickers ──────────────────────────────────────────────────
+
+  // ── Garden seed drops ──────────────────────────────
+  socket.on("seeds:sync", () => {
+    const player = players.get(socket.id);
+    if (!player) return;
+    sendSeedState(socket, player.map);
+  });
+
+  socket.on("seeds:pickup", async ({ id } = {}) => {
+    const player = players.get(socket.id);
+    if (!player || player.map !== SEED_MAP) return;
+    if (typeof id !== "string") return;
+
+    // Nothing to store it in, so leave the seed for someone who can keep it.
+    if (!player.userId) {
+      socket.emit("seeds:error", { message: "Sign in to keep seeds." });
+      return;
+    }
+
+    // First claim wins; everyone else's click finds nothing here.
+    const seed = seedSpawner.claim(id, player.name);
+    if (!seed) return;
+
+    try {
+      const count = await grantSeed(player.userId, seed.seedId);
+      // grantSeed only returns null when there was nothing to take away, which
+      // can't happen while adding — treat it as a failed write.
+      if (count === null) throw new Error("seed_inventory refused the grant");
+      socket.emit("seeds:granted", { seedId: seed.seedId, rarity: seed.rarity, count });
+    } catch (err) {
+      console.error("Failed to grant seed:", err);
+      // The claim already took it off the ground — put it back rather than
+      // charging the player a find for a failed write.
+      seedSpawner.restore(seed);
+      socket.emit("seeds:error", { message: "That seed slipped away." });
+    }
+  });
 
   socket.on("guestbook:join", ({ profileUserId }) => {
     if (!profileUserId || !UUID_RE.test(profileUserId)) return;
@@ -669,7 +774,9 @@ io.on("connection", (socket) => {
         void resolveChessGame(chessOpponentId, socket.id, "disconnect", player.userId);
       }
 
-      socket.to(mapRoom(player.map)).emit("player:left", { id: socket.id });
+      const room = roomOf(player);
+      socket.to(room).emit("player:left", { id: socket.id });
+      forgetIfEmpty(room);
     }
 
     console.log(`${player?.name || "Unknown"} disconnected (${players.size} players online)`);

@@ -1,8 +1,11 @@
 const express = require("express");
 const rateLimit = require("express-rate-limit");
-const { v4: uuidv4 } = require("uuid");
 const supabase = require("../lib/supabase");
 const auth = require("../middleware/auth");
+
+const { xpForLevel, xpPercent, MAX_LEVEL } = require("../lib/xp");
+const inventorySlots = require("../lib/inventorySlots");
+const { spendConsumable, grantConsumable } = require("../lib/consumables");
 
 const router = express.Router();
 
@@ -42,18 +45,12 @@ const registerLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-const guestLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000,
-  max: 10,
-  message: { message: "Too many guest sessions from this IP. Try again later." },
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-
 // email is read-only — synced from auth.users by the DB trigger
 function toPublic(profile) {
   const roles = [...new Set([profile.role || "player", ...(profile.roles || [])])];
-  const needsSetup = !profile.is_guest && !profile.name;
+  const needsSetup = !profile.name;
+  const level = profile.level || 1;
+  const xpNeeded = xpForLevel(level);
   return {
     id:           profile.id,
     name:         profile.name || "",
@@ -62,13 +59,23 @@ function toPublic(profile) {
     avatar:       profile.avatar || "",
     bio:          profile.bio || "",
     selectedBadge: profile.selected_badge || null,
-    isGuest:      profile.is_guest || false,
     isBanned:     profile.is_banned || false,
     role:         profile.role || "player",
     roles,
-    level:        profile.level || 1,
+    level,
     coins:        profile.coins || 0,
     gems:         profile.gems || 0,
+    // Wardrobe capacity. Occupancy isn't in here — the shop asks for it when
+    // it opens (GET /api/store/inventory/slots), since buying and selling move
+    // it far more often than this payload is refetched.
+    inventorySlots: inventorySlots.slotsOf(profile),
+    maxInventorySlots: inventorySlots.MAX,
+    // XP earned into the current level, what the next one costs on the curve
+    // (lib/xp.js), and how full the HUD's vial should be. null at the cap.
+    xp:           profile.xp || 0,
+    xpForNextLevel: Number.isFinite(xpNeeded) ? xpNeeded : null,
+    xpPercent:    xpPercent(level, profile.xp || 0),
+    maxLevel:     MAX_LEVEL,
     customization: profile.customization || {},
     ...(needsSetup ? { needsSetup: true } : {}),
   };
@@ -147,47 +154,6 @@ router.post("/login", loginLimiter, async (req, res) => {
   }
 });
 
-// ── Guest ─────────────────────────────────────────────────
-// Uses admin.createUser to bypass email confirmation for disposable accounts.
-// Profile is created by the DB trigger, then updated with guest-specific fields.
-router.post("/guest", guestLimiter, async (req, res) => {
-  try {
-    const guestEmail    = `guest_${uuidv4()}@guest.fv`;
-    const guestPassword = uuidv4();
-    const guestName     = `Guest_${uuidv4().slice(0, 6)}`;
-
-    const { data: { user }, error: createError } = await supabase.auth.admin.createUser({
-      email: guestEmail,
-      password: guestPassword,
-      email_confirm: true,
-    });
-    if (createError) throw createError;
-
-    // Trigger already inserted the profile row — set guest-specific fields
-    await supabase
-      .from("profiles")
-      .update({ name: guestName, is_guest: true })
-      .eq("id", user.id);
-
-    const { data: { session }, error: signInError } = await supabase.auth.signInWithPassword({
-      email: guestEmail,
-      password: guestPassword,
-    });
-    if (signInError) throw signInError;
-
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("*")
-      .eq("id", user.id)
-      .single();
-
-    res.status(201).json({ user: toPublic(profile), token: session.access_token, refreshToken: session.refresh_token });
-  } catch (err) {
-    console.error("Guest creation error:", err);
-    res.status(500).json({ message: "Server error." });
-  }
-});
-
 // ── Me (used after OAuth redirect to fetch profile) ───────
 router.get("/me", auth, async (req, res) => {
   try {
@@ -245,7 +211,10 @@ router.post("/setup", auth, async (req, res) => {
 
 
 // ── Change display name ───────────────────────────────────
-// Applies immediately — no confirmation step and no cooldown for now.
+// Costs one "name_change" consumable, bought in the shop's Account tab. The
+// charge is enforced here rather than only in the UI, since the endpoint is
+// reachable without it. The initial name is set by POST /setup instead, which
+// is free — this route is only ever a *re*name.
 const NAME_MAX = 20;
 
 router.patch("/name", auth, async (req, res) => {
@@ -269,13 +238,25 @@ router.patch("/name", auth, async (req, res) => {
       .limit(1);
     if (taken?.length) return res.status(409).json({ message: "That name is already taken." });
 
+    // Spent only once the name is known to be usable, so a rejected name never
+    // costs the item. Everything after this point has to put it back on failure.
+    const remaining = await spendConsumable(req.userId, "name_change");
+    if (remaining === null) {
+      return res.status(403).json({
+        message: "You need a Name Change item. Buy one in the shop's Account tab.",
+      });
+    }
+
     const { data: profile, error } = await supabase
       .from("profiles")
       .update({ name: trimmed })
       .eq("id", req.userId)
       .select("id, name")
       .single();
-    if (error || !profile) return res.status(404).json({ message: "User not found." });
+    if (error || !profile) {
+      await grantConsumable(req.userId, "name_change").catch(() => {});
+      return res.status(404).json({ message: "User not found." });
+    }
 
     // Keep the live world in sync: the in-memory row is what new joiners get in
     // the online list, and the event refreshes nameplates already on screen.
@@ -288,7 +269,7 @@ router.patch("/name", auth, async (req, res) => {
       }
     }
 
-    res.json({ name: trimmed });
+    res.json({ name: trimmed, nameChangesLeft: remaining });
   } catch (err) {
     console.error("Name update error:", err);
     res.status(500).json({ message: "Server error." });

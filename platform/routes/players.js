@@ -8,7 +8,6 @@ router.get('/popular', async (req, res) => {
     const { data, error } = await supabase
       .from('profiles')
       .select('id, name, platform_username, popularity')
-      .eq('is_guest', false)
       .order('popularity', { ascending: false })
       .limit(3);
 
@@ -36,7 +35,6 @@ router.get('/chess-leaderboard', async (req, res) => {
     const { data, error } = await supabase
       .from('profiles')
       .select('id, name, platform_username, chess_rating')
-      .eq('is_guest', false)
       .order('chess_rating', { ascending: false })
       .limit(3);
 

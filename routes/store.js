@@ -1,6 +1,8 @@
 const express = require("express");
 const auth = require("../middleware/auth");
 const supabase = require("../lib/supabase");
+const slots = require("../lib/inventorySlots");
+const catalogue = require("../lib/shopCatalogue");
 
 const router = express.Router();
 
@@ -93,6 +95,96 @@ router.get("/", auth, async (req, res) => {
   }
 });
 
+// ── GET /api/store/catalogue ──────────────────────────────
+// What the shop's Lis and Membership tabs sell. Static, but served rather than
+// baked into the client so the price a checkout is charged against can only
+// ever come from here (lib/shopCatalogue.js).
+router.get("/catalogue", auth, (req, res) => {
+  res.json({
+    currency:   catalogue.CURRENCY,
+    lisPacks:   catalogue.LIS_PACKS,
+    membership: catalogue.MEMBERSHIP,
+  });
+});
+
+/**
+ * Wardrobe capacity for one player: how many clothing slots they own, how many
+ * are filled, and what the shop's expansion costs. Seeds live in their own bag
+ * (lib/seedInventory.js) and never show up here.
+ */
+async function readSlots(userId) {
+  const [{ data: profile, error: pErr }, { count, error: cErr }] = await Promise.all([
+    supabase.from("profiles").select("inventory_slots").eq("id", userId).single(),
+    supabase.from("inventory").select("id", { count: "exact", head: true }).eq("user_id", userId),
+  ]);
+  if (pErr || !profile) return null;
+  if (cErr) throw cErr;
+
+  const total = slots.slotsOf(profile);
+  const used  = count ?? 0;
+  return {
+    slots:     total,
+    used,
+    available: Math.max(0, total - used),
+    max:       slots.MAX,
+    expansion: slots.PACK,
+  };
+}
+
+// ── GET /api/store/inventory/slots ────────────────────────
+router.get("/inventory/slots", auth, async (req, res) => {
+  try {
+    const state = await readSlots(req.userId);
+    if (!state) return res.status(404).json({ message: "User not found." });
+    res.json(state);
+  } catch (err) {
+    console.error("Inventory slots fetch error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── POST /api/store/inventory/slots/purchase ──────────────
+// Buys exactly one expansion pack; the RPC holds the profile row so a
+// double-click can't spend the gems twice (migrations/add_inventory_slots.sql).
+router.post("/inventory/slots/purchase", auth, async (req, res) => {
+  try {
+    const { data, error } = await supabase.rpc("purchase_inventory_slots", {
+      p_user_id: req.userId,
+      p_amount:  slots.PACK.amount,
+      p_cost:    slots.PACK.cost,
+      p_max:     slots.MAX,
+    });
+    if (error) throw error;
+
+    if (!data?.ok) {
+      const message =
+        data?.reason === "at_max"
+          ? `Your inventory is already at the maximum of ${slots.MAX} slots.`
+          : data?.reason === "insufficient_gems"
+            ? `Not enough Lis. Need ${slots.PACK.cost}, have ${data.gems}.`
+            : "User not found.";
+      return res.status(data?.reason === "not_found" ? 404 : 400).json({ message });
+    }
+
+    // Re-read for the occupancy count; the RPC's own totals stand in should the
+    // profile have gone away between the two calls.
+    const state = await readSlots(req.userId);
+    res.json({
+      success: true,
+      gems: data.gems,
+      slots: data.slots,
+      used: 0,
+      available: data.slots,
+      max: slots.MAX,
+      expansion: slots.PACK,
+      ...state,
+    });
+  } catch (err) {
+    console.error("Inventory slots purchase error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
 // ── GET /api/store/inventory ──────────────────────────────
 router.get("/inventory", auth, async (req, res) => {
   try {
@@ -159,10 +251,27 @@ router.post("/purchase", auth, async (req, res) => {
 
     const { data: profile, error: pErr } = await supabase
       .from("profiles")
-      .select("coins, gems")
+      .select("coins, gems, inventory_slots")
       .eq("id", req.userId)
       .single();
     if (pErr || !profile) return res.status(404).json({ message: "User not found." });
+
+    // Every item bought takes a wardrobe slot, so the whole basket has to fit
+    // before any of it is paid for. More slots are sold in the shop's Account
+    // tab (POST /inventory/slots/purchase).
+    const { count: usedSlots, error: sErr } = await supabase
+      .from("inventory")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", req.userId);
+    if (sErr) throw sErr;
+
+    const totalSlots = slots.slotsOf(profile);
+    const free = totalSlots - (usedSlots ?? 0);
+    if (purchaseItems.length > free) {
+      return res.status(400).json({
+        message: `Not enough inventory space. ${free} of ${totalSlots} slots free, ${purchaseItems.length} needed.`,
+      });
+    }
 
     const itemIds = purchaseItems.map((pi) => pi.id);
 
@@ -235,7 +344,14 @@ router.post("/purchase", auth, async (req, res) => {
       .eq("id", req.userId)
       .single();
 
-    res.json({ success: true, coins: updated.coins, gems: updated.gems, purchasedIds: itemIds });
+    res.json({
+      success: true,
+      coins: updated.coins,
+      gems: updated.gems,
+      purchasedIds: itemIds,
+      slots: totalSlots,
+      used: (usedSlots ?? 0) + purchaseItems.length,
+    });
   } catch (err) {
     console.error("Purchase error:", err);
     res.status(500).json({ message: "Server error." });
