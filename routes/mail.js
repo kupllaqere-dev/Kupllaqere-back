@@ -2,6 +2,7 @@ const express = require("express");
 const { v4: uuidv4 } = require("uuid");
 const auth = require("../middleware/auth");
 const supabase = require("../lib/supabase");
+const { countUnread: countUnreadSystemMail } = require("../lib/systemMail");
 
 const router = express.Router();
 
@@ -85,7 +86,8 @@ async function buildThreadSummaries(threadIds, userId) {
   );
 }
 
-// GET /api/mail/unread-count
+// GET /api/mail/unread-count — player mail and system mail together, since
+// the HUD shows one badge for the whole Mail tab.
 router.get("/unread-count", auth, async (req, res) => {
   try {
     const { count, error } = await supabase
@@ -94,7 +96,8 @@ router.get("/unread-count", auth, async (req, res) => {
       .eq("to_id", req.userId)
       .eq("read", false);
     if (error) throw error;
-    res.json({ count: count || 0 });
+    const systemCount = await countUnreadSystemMail(req.userId).catch(() => 0);
+    res.json({ count: (count || 0) + systemCount });
   } catch (err) {
     console.error("Unread count error:", JSON.stringify(err), err);
     res.status(500).json({ message: "Server error." });

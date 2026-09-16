@@ -2,6 +2,7 @@ const express = require("express");
 const auth = require("../middleware/auth");
 const supabase = require("../lib/supabase");
 const sanitizeHtml = require("sanitize-html");
+const { awardGuestbookMessage } = require("../lib/popularity");
 
 function strip(str) {
   return sanitizeHtml(str, { allowedTags: [], allowedAttributes: {} });
@@ -79,6 +80,10 @@ router.post("/:userId", auth, async (req, res) => {
       .select()
       .single();
     if (error) throw error;
+
+    // Capped at one a day per signer, so a wall of messages from one person
+    // is still only worth the one award.
+    await awardGuestbookMessage(userId, req.userId);
 
     res.status(201).json({
       comment: {

@@ -10,9 +10,11 @@ const friendRoutes = require("./routes/friends");
 const soulMateRoutes = require("./routes/soulmate");
 const userRoutes = require("./routes/users");
 const mailRoutes = require("./routes/mail");
+const systemMailRoutes = require("./routes/system-mail");
 const adminRoutes = require("./routes/admin");
 const creatorRoutes = require("./routes/creator");
 const storeRoutes = require("./routes/store");
+const giftRoutes = require("./routes/gifts");
 const guestBookRoutes = require("./routes/guestbook");
 const seedRoutes = require("./routes/seeds");
 const consumableRoutes = require("./routes/consumables");
@@ -31,6 +33,7 @@ const { CATEGORY_SUBCATEGORIES } = require("./lib/categories");
 const online = require("./lib/online");
 const { SeedSpawner } = require("./lib/seedSpawner");
 const { grantSeed } = require("./lib/seedInventory");
+const { register: registerRealtime } = require("./lib/realtime");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -274,6 +277,8 @@ function historyFor(room) {
 
 app.locals.io = io;
 app.locals.socketsForUser = socketsForUser;
+// Same handles for the libs under lib/, which are called without a request.
+registerRealtime(io, socketsForUser);
 app.locals.players = players;
 
 // Routes
@@ -283,9 +288,11 @@ app.use("/api/friends", friendRoutes);
 app.use("/api/soulmate", soulMateRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/mail", mailRoutes);
+app.use("/api/system-mail", systemMailRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/creator", creatorRoutes);
 app.use("/api/store", storeRoutes);
+app.use("/api/gifts", giftRoutes);
 app.use("/api/guestbook", guestBookRoutes);
 app.use("/api/seeds", seedRoutes);
 app.use("/api/consumables", consumableRoutes);

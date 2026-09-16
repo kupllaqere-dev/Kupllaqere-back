@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const supabase = require('../../lib/supabase');
+const { awardProfileView } = require('../../lib/popularity');
 
 // GET /api/platform/players/popular
 router.get('/popular', async (req, res) => {
@@ -18,15 +19,13 @@ router.get('/popular', async (req, res) => {
   }
 });
 
-// POST /api/platform/players/:id/view — increment popularity (best-effort, no auth required)
+// POST /api/platform/players/:id/view — a profile read on the website counts
+// as a visit. There is no signed-in viewer here, so the award is anonymous and
+// every anonymous view of one profile shares a single daily slot — see the
+// null-actor note in lib/popularity.js. Best-effort: award() never throws.
 router.post('/:id/view', async (req, res) => {
-  try {
-    const { error } = await supabase.rpc('increment_popularity', { p_id: req.params.id });
-    if (error) throw error;
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
+  const { popularity } = await awardProfileView(req.params.id, null);
+  res.json({ success: true, popularity });
 });
 
 // GET /api/platform/players/chess-leaderboard

@@ -2,6 +2,7 @@ const express = require("express");
 const supabase = require("../lib/supabase");
 const online   = require("../lib/online");
 const auth     = require("../middleware/auth");
+const { awardProfileView, awardProfileLike, revokeProfileLike } = require("../lib/popularity");
 
 const router = express.Router();
 
@@ -115,18 +116,38 @@ router.get("/:id/like-state", auth, async (req, res) => {
   }
 });
 
+// POST /api/users/:id/visit — count a profile opening towards its owner's
+// popularity. Capped at one a day per visitor by lib/popularity.js, so the
+// client is free to call it every time the profile is opened.
+router.post("/:id/visit", auth, async (req, res) => {
+  try {
+    const { popularity } = await awardProfileView(req.params.id, req.userId);
+    res.json({ popularity });
+  } catch (err) {
+    console.error("Profile visit error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
 // POST /api/users/:id/like — toggle like on/off; returns { liked, popularity }
 router.post("/:id/like", auth, async (req, res) => {
   try {
     const { id } = req.params;
     if (id === req.userId) return res.status(400).json({ message: "Cannot like your own profile." });
 
+    // The RPC only flips the like row — the points it's worth, and taking them
+    // back on an unlike, belong to the popularity library.
     const { data, error } = await supabase.rpc("toggle_profile_like", {
       p_liker_id: req.userId,
       p_liked_id: id,
     });
     if (error) throw error;
-    res.json(data);
+
+    const { popularity } = data.liked
+      ? await awardProfileLike(id, req.userId)
+      : await revokeProfileLike(id, req.userId);
+
+    res.json({ liked: data.liked, popularity });
   } catch (err) {
     console.error("Like toggle error:", err);
     res.status(500).json({ message: "Server error." });

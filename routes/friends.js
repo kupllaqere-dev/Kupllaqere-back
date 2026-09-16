@@ -2,6 +2,7 @@ const express = require("express");
 const auth = require("../middleware/auth");
 const supabase = require("../lib/supabase");
 const { isOnline, getEffectiveStatus } = require("../lib/online");
+const { awardFriendRequest, awardFriendAccept } = require("../lib/popularity");
 
 const router = express.Router();
 
@@ -136,6 +137,8 @@ router.post("/request", auth, async (req, res) => {
       }
       // Target had sent me a request → accept it
       await supabase.from("friendships").update({ status: "accepted" }).eq("id", existing.id);
+      // They are the one whose request got taken up, so the accept award is theirs.
+      await awardFriendAccept(targetId, req.userId);
       notifyFriendsChanged(req, [req.userId, targetId]);
       return res.json({ status: "accepted" });
     }
@@ -145,6 +148,8 @@ router.post("/request", auth, async (req, res) => {
       friend_id: targetId,
       status:    "pending",
     });
+
+    await awardFriendRequest(targetId, req.userId);
 
     notifyFriendsChanged(req, [req.userId, targetId]);
     res.json({ status: "sent" });
@@ -172,6 +177,8 @@ router.post("/accept", auth, async (req, res) => {
     if (!row) return res.status(400).json({ message: "No pending request from this user." });
 
     await supabase.from("friendships").update({ status: "accepted" }).eq("id", row.id);
+    // The award goes to whoever sent the request, not to whoever accepted it.
+    await awardFriendAccept(userId, req.userId);
     notifyFriendsChanged(req, [req.userId, userId]);
     res.json({ status: "accepted" });
   } catch (err) {
