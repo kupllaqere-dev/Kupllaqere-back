@@ -3,6 +3,8 @@ const auth = require("../middleware/auth");
 const supabase = require("../lib/supabase");
 const slots = require("../lib/inventorySlots");
 const catalogue = require("../lib/shopCatalogue");
+const vials = require("../lib/vials");
+const { grantConsumable } = require("../lib/consumables");
 
 const router = express.Router();
 
@@ -169,6 +171,7 @@ router.post("/inventory/slots/purchase", auth, async (req, res) => {
     // Re-read for the occupancy count; the RPC's own totals stand in should the
     // profile have gone away between the two calls.
     const state = await readSlots(req.userId);
+    const lis = await vials.recordSpend(supabase, grantConsumable, req.userId, "gems", slots.PACK.cost);
     res.json({
       success: true,
       gems: data.gems,
@@ -178,6 +181,7 @@ router.post("/inventory/slots/purchase", auth, async (req, res) => {
       max: slots.MAX,
       expansion: slots.PACK,
       ...state,
+      ...(lis ? { vial: { lis } } : {}),
     });
   } catch (err) {
     console.error("Inventory slots purchase error:", err);
@@ -251,7 +255,7 @@ router.post("/purchase", auth, async (req, res) => {
 
     const { data: profile, error: pErr } = await supabase
       .from("profiles")
-      .select("coins, gems, inventory_slots")
+      .select("coins, gems, inventory_slots, nectar_progress, nectar_vials, lis_progress, lis_vials")
       .eq("id", req.userId)
       .single();
     if (pErr || !profile) return res.status(404).json({ message: "User not found." });
@@ -320,6 +324,35 @@ router.post("/purchase", auth, async (req, res) => {
     if (totalCoins > 0) currencyUpdate.coins = profile.coins - totalCoins;
     if (totalGems  > 0) currencyUpdate.gems  = profile.gems  - totalGems;
 
+    // Every coin/gem spent also fills the Nectar/Lis vial (lib/vials.js) —
+    // folded into the same update as the deduction above rather than a
+    // second round trip.
+    const vialResult = {};
+    if (totalCoins > 0) {
+      const r = vials.addSpend("nectar", profile.nectar_progress, profile.nectar_vials, totalCoins);
+      currencyUpdate.nectar_progress = r.progress;
+      currencyUpdate.nectar_vials = r.vialsCompleted;
+      vialResult.nectar = {
+        pct: vials.pct("nectar", r.progress, r.vialsCompleted),
+        needed: vials.costForVial("nectar", r.vialsCompleted),
+        progress: r.progress,
+        vials: r.vialsCompleted,
+        gained: r.gained,
+      };
+    }
+    if (totalGems > 0) {
+      const r = vials.addSpend("lis", profile.lis_progress, profile.lis_vials, totalGems);
+      currencyUpdate.lis_progress = r.progress;
+      currencyUpdate.lis_vials = r.vialsCompleted;
+      vialResult.lis = {
+        pct: vials.pct("lis", r.progress, r.vialsCompleted),
+        needed: vials.costForVial("lis", r.vialsCompleted),
+        progress: r.progress,
+        vials: r.vialsCompleted,
+        gained: r.gained,
+      };
+    }
+
     // Insert inventory entries
     const inventoryInserts = purchaseItems.map((pi) => {
       const item = itemMap.get(pi.id);
@@ -338,6 +371,13 @@ router.post("/purchase", auth, async (req, res) => {
       supabase.from("inventory").insert(inventoryInserts),
     ]);
 
+    // Cash in any vial(s) that just filled for a trophy each.
+    for (const [kind, result] of Object.entries(vialResult)) {
+      for (let i = 0; i < result.gained; i += 1) {
+        result.owned = await grantConsumable(req.userId, `${kind}_vial`);
+      }
+    }
+
     const { data: updated } = await supabase
       .from("profiles")
       .select("coins, gems")
@@ -351,6 +391,7 @@ router.post("/purchase", auth, async (req, res) => {
       purchasedIds: itemIds,
       slots: totalSlots,
       used: (usedSlots ?? 0) + purchaseItems.length,
+      ...(Object.keys(vialResult).length ? { vial: vialResult } : {}),
     });
   } catch (err) {
     console.error("Purchase error:", err);

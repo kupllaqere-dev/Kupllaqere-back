@@ -4,6 +4,9 @@ const supabase = require("../lib/supabase");
 const catalogue = require("../lib/giftCatalogue");
 const { sendSystemMail } = require("../lib/systemMail");
 const { emitToUser } = require("../lib/realtime");
+const { trackQuestEvent } = require("../lib/quests");
+const vials = require("../lib/vials");
+const { grantConsumable } = require("../lib/consumables");
 
 const router = express.Router();
 
@@ -119,8 +122,17 @@ router.post("/send", auth, async (req, res) => {
 
     emitToUser(recipientId, "gift:received", gift);
     if (data.membership) emitToUser(recipientId, "membership:updated", data.membership);
+    void trackQuestEvent(req.userId, "gift_send");
 
-    res.json({ success: true, gems: data.gems, gift, membership: data.membership ?? null });
+    const lis = await vials.recordSpend(supabase, grantConsumable, req.userId, "gems", product.price);
+
+    res.json({
+      success: true,
+      gems: data.gems,
+      gift,
+      membership: data.membership ?? null,
+      ...(lis ? { vial: { lis } } : {}),
+    });
   } catch (err) {
     console.error("Gift send error:", err);
     res.status(500).json({ message: "Server error." });

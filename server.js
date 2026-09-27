@@ -19,6 +19,8 @@ const guestBookRoutes = require("./routes/guestbook");
 const seedRoutes = require("./routes/seeds");
 const consumableRoutes = require("./routes/consumables");
 const farmRoutes = require("./routes/farm");
+const questRoutes = require("./routes/quests");
+const devRoutes = require("./routes/dev");
 const { router: guestbookStickerRoutes, VALID_ASSET_IDS: STICKER_ASSET_IDS, MAX_STICKERS } = require("./routes/guestbook-stickers");
 const platformForumRoutes = require("./platform/routes/forum");
 const platformPlayersRoutes = require("./platform/routes/players");
@@ -34,6 +36,7 @@ const online = require("./lib/online");
 const { SeedSpawner } = require("./lib/seedSpawner");
 const { grantSeed } = require("./lib/seedInventory");
 const { register: registerRealtime } = require("./lib/realtime");
+const { trackQuestEvent } = require("./lib/quests");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -223,6 +226,10 @@ async function resolveChessGame(winnerSocketId, loserSocketId, endedBy, loserUse
   } catch (err) {
     console.error("Chess rating update failed:", err);
   }
+
+  for (const uid of [winnerId, loserId]) {
+    if (uid) void trackQuestEvent(uid, "chess_play");
+  }
 }
 
 // Draws just record the game; no rating changes.
@@ -235,6 +242,10 @@ async function resolveChessDraw(socketIdA, socketIdB) {
     await supabase.from("chess_games").insert({ winner_id: null, loser_id: null, is_draw: true, ended_by: "draw" });
   } catch (err) {
     console.error("Chess draw record failed:", err);
+  }
+
+  for (const uid of [players.get(socketIdA)?.userId, players.get(socketIdB)?.userId]) {
+    if (uid) void trackQuestEvent(uid, "chess_play");
   }
 }
 
@@ -297,6 +308,8 @@ app.use("/api/guestbook", guestBookRoutes);
 app.use("/api/seeds", seedRoutes);
 app.use("/api/consumables", consumableRoutes);
 app.use("/api/farm", farmRoutes);
+app.use("/api/quests", questRoutes);
+app.use("/api/dev", devRoutes);
 app.use("/api/guestbook-stickers", guestbookStickerRoutes);
 app.use("/api/platform/forum", platformForumRoutes);
 app.use("/api/platform/players", platformPlayersRoutes);
@@ -419,6 +432,7 @@ io.on("connection", (socket) => {
     socket.emit("game:state", { you: player, map: player.map, players: playersWith(player) });
     socket.to(roomOf(player)).emit("player:joined", player);
     sendSeedState(socket, player.map);
+    if (player.userId) void trackQuestEvent(player.userId, `visit_map:${player.map}`);
 
     console.log(`${player.name} joined ${player.map} (${players.size} players online)`);
   });
@@ -446,6 +460,7 @@ io.on("connection", (socket) => {
     socket.emit("map:changed", { map: nextMap, players: playersWith(player) });
     socket.to(roomOf(player)).emit("player:joined", player);
     sendSeedState(socket, nextMap);
+    if (player.userId) void trackQuestEvent(player.userId, `visit_map:${nextMap}`);
 
     console.log(`${player.name} moved ${prevMap} -> ${nextMap}`);
   });
@@ -494,6 +509,7 @@ io.on("connection", (socket) => {
       if (history.length > MAX_CHAT_HISTORY) history.shift();
     }
     io.to(roomOf(player)).emit("chat:message", message);
+    if (player.userId) void trackQuestEvent(player.userId, "chat_message");
   });
 
   socket.on("chat:whisper", (data) => {
@@ -568,6 +584,19 @@ io.on("connection", (socket) => {
     } else if (result === "draw") {
       void resolveChessDraw(socket.id, opponentSocketId);
     }
+  });
+
+  // ── Shell game (Beach) ────────────────────────────────────────────────
+  // The minigame itself is entirely client-side; these two pings are only so
+  // quest progress has something authoritative to track.
+  socket.on("shell:play", () => {
+    const player = players.get(socket.id);
+    if (player?.userId) void trackQuestEvent(player.userId, "shell_play");
+  });
+
+  socket.on("shell:win", () => {
+    const player = players.get(socket.id);
+    if (player?.userId) void trackQuestEvent(player.userId, "shell_win");
   });
 
   // ── Guestbook stickers ──────────────────────────────────────────────────
@@ -691,6 +720,7 @@ io.on("connection", (socket) => {
 
       // Broadcast to every client viewing this guestbook
       io.to(`guestbook:${profileUserId}`).emit("guestbook:stickerAdded", sticker);
+      void trackQuestEvent(player.userId, "guestbook_sticker");
     } catch (err) {
       console.error("guestbook:addSticker error:", err);
       socket.emit("guestbook:error", { message: "Failed to place sticker." });

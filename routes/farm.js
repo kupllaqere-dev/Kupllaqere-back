@@ -11,6 +11,7 @@ const {
   awardReward,
   isPlotIndex,
 } = require("../lib/farm");
+const { trackQuestEvent } = require("../lib/quests");
 
 const router = express.Router();
 
@@ -66,6 +67,7 @@ router.post("/harvest", auth, async (req, res) => {
     }
 
     const balances = await awardReward(req.userId, reward);
+    void trackQuestEvent(req.userId, "farm_harvest");
     res.json({ plotIndex, seedId: plot.seedId, reward, ...balances });
   } catch (err) {
     console.error("Failed to harvest plot:", err);

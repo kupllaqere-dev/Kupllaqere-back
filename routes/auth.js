@@ -4,6 +4,7 @@ const supabase = require("../lib/supabase");
 const auth = require("../middleware/auth");
 
 const { xpForLevel, xpPercent, MAX_LEVEL } = require("../lib/xp");
+const vials = require("../lib/vials");
 const inventorySlots = require("../lib/inventorySlots");
 const { spendConsumable, grantConsumable } = require("../lib/consumables");
 
@@ -76,6 +77,16 @@ function toPublic(profile) {
     xpForNextLevel: Number.isFinite(xpNeeded) ? xpNeeded : null,
     xpPercent:    xpPercent(level, profile.xp || 0),
     maxLevel:     MAX_LEVEL,
+    // Nectar/Lis vials fill from spending rather than earning (lib/vials.js) —
+    // same shape as the XP fields above, one pair per currency.
+    nectarProgress: profile.nectar_progress || 0,
+    nectarNeeded:   vials.costForVial("nectar", profile.nectar_vials || 0),
+    nectarVials:    profile.nectar_vials || 0,
+    nectarPct:      vials.pct("nectar", profile.nectar_progress || 0, profile.nectar_vials || 0),
+    lisProgress:    profile.lis_progress || 0,
+    lisNeeded:      vials.costForVial("lis", profile.lis_vials || 0),
+    lisVials:       profile.lis_vials || 0,
+    lisPct:         vials.pct("lis", profile.lis_progress || 0, profile.lis_vials || 0),
     customization: profile.customization || {},
     ...(needsSetup ? { needsSetup: true } : {}),
   };

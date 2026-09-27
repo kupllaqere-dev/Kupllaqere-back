@@ -1,7 +1,8 @@
 const express = require("express");
 const auth = require("../middleware/auth");
 const supabase = require("../lib/supabase");
-const { CATALOGUE, find, listConsumables } = require("../lib/consumables");
+const { CATALOGUE, find, listConsumables, grantConsumable } = require("../lib/consumables");
+const vials = require("../lib/vials");
 
 const router = express.Router();
 
@@ -41,8 +42,11 @@ router.post("/purchase", auth, async (req, res) => {
       });
     }
 
+    // Recorded before the re-read below so `owned` already reflects a trophy
+    // grant, if spending this item's cost just filled a vial.
+    const lis = await vials.recordSpend(supabase, grantConsumable, req.userId, "gems", item.cost);
     const owned = await listConsumables(req.userId);
-    res.json({ success: true, gems: data.gems, owned });
+    res.json({ success: true, gems: data.gems, owned, ...(lis ? { vial: { lis } } : {}) });
   } catch (err) {
     console.error("Consumable purchase error:", err);
     res.status(500).json({ message: "Server error." });
