@@ -5,7 +5,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "worker": "node workers/atlasWorker.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.4",

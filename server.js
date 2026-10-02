@@ -37,6 +37,7 @@ const { SeedSpawner } = require("./lib/seedSpawner");
 const { grantSeed } = require("./lib/seedInventory");
 const { register: registerRealtime } = require("./lib/realtime");
 const { trackQuestEvent } = require("./lib/quests");
+const { startAtlasWorker } = require("./workers/atlasWorker");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -850,4 +851,7 @@ setInterval(async () => {
 server.listen(PORT, () => {
   console.log(`Game server running on http://localhost:${PORT}`);
   console.log("Using Supabase for data storage.");
+  // Packs creator uploads into atlases. Set ATLAS_WORKER=off to run it as its
+  // own process instead (`npm run worker`).
+  if (process.env.ATLAS_WORKER !== "off") startAtlasWorker();
 });

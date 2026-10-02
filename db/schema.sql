@@ -48,6 +48,7 @@ CREATE TABLE items (
   coin_price        INTEGER,
   gem_price         INTEGER,
   uploaded_by       UUID REFERENCES profiles(id) ON DELETE SET NULL,
+  atlas_json_url    TEXT,
   created_at        TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -99,7 +100,7 @@ CREATE INDEX soulmate_requests_to_idx ON soulmate_requests (to_id);
 
 -- ── submissions ───────────────────────────────────────────
 -- Creator-submitted items awaiting admin approval.
--- variants stored as JSONB: [{ color, imageUrl, thumbnailUrl }]
+-- variants stored as JSONB: [{ itemId, imageUrl, thumbnailUrl, atlasJsonUrl? }]
 CREATE TABLE submissions (
   id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   name         TEXT NOT NULL CHECK (char_length(name) <= 40),
@@ -114,9 +115,23 @@ CREATE TABLE submissions (
   set_code     TEXT,
   is_set       BOOLEAN DEFAULT FALSE,
   set_position INTEGER,
-  created_at   TIMESTAMPTZ DEFAULT NOW()
+  created_at   TIMESTAMPTZ DEFAULT NOW(),
+  -- rig clothing (migrations/creator_rig_submissions.sql)
+  format           TEXT NOT NULL DEFAULT 'spritesheet' CHECK (format IN ('spritesheet', 'rig')),
+  parts            JSONB NOT NULL DEFAULT '[]',
+  atlas_status     TEXT CHECK (atlas_status IS NULL OR atlas_status IN ('queued', 'packing', 'ready', 'failed')),
+  atlas_job_id     UUID,
+  atlas_attempts   INTEGER NOT NULL DEFAULT 0,
+  atlas_claimed_at TIMESTAMPTZ,
+  atlas_packed_at  TIMESTAMPTZ,
+  atlas_error      TEXT,
+  atlas_url        TEXT,
+  atlas_json_url   TEXT,
+  atlas_size       JSONB,
+  thumbnail_url    TEXT
 );
 
+CREATE INDEX submissions_atlas_queue_idx ON submissions (atlas_status, created_at) WHERE atlas_status IN ('queued', 'packing');
 CREATE INDEX submissions_uploaded_by_idx ON submissions (uploaded_by);
 CREATE INDEX submissions_set_code_idx ON submissions (set_code);
 CREATE INDEX submissions_status_idx ON submissions (status);

@@ -7,6 +7,8 @@ const supabase = require("../lib/supabase");
 const { uploadFile, deleteFiles } = require("../lib/storage");
 const { CATEGORY_SUBCATEGORIES } = require("../lib/categories");
 const online = require("../lib/online");
+const { serializeSubmission, groupSubmissions } = require("../lib/submissions");
+const { enqueueAtlas } = require("../workers/atlasWorker");
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -16,6 +18,7 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 function isPng(buf) { return buf.length >= 8 && buf.subarray(0, 8).equals(PNG_MAGIC); }
 
 async function createItemsFromSubmission(submission) {
+  // Rig items have one variant: the packed atlas (image_url) and its JSON.
   const inserts = (submission.variants || []).map((variant) => ({
     id:            variant.itemId || uuidv4(),
     name:          submission.name,
@@ -25,6 +28,7 @@ async function createItemsFromSubmission(submission) {
     image_url:     variant.imageUrl,
     thumbnail_url: variant.thumbnailUrl || "",
     uploaded_by:   submission.uploaded_by,
+    ...(variant.atlasJsonUrl ? { atlas_json_url: variant.atlasJsonUrl } : {}),
   }));
   if (inserts.length) {
     const { error } = await supabase.from("items").insert(inserts);
@@ -406,31 +410,7 @@ router.get("/submissions", async (req, res) => {
     const { data: allSubs, error } = await query;
     if (error) throw error;
 
-    const seen    = new Set();
-    const grouped = [];
-    for (const sub of allSubs || []) {
-      if (!sub.is_set) {
-        grouped.push({ ...sub, id: sub.id, uploadedBy: sub.profiles || null });
-      } else {
-        if (!seen.has(sub.set_code)) {
-          seen.add(sub.set_code);
-          const setItems = (allSubs || [])
-            .filter((s) => s.set_code === sub.set_code)
-            .sort((a, b) => (a.set_position ?? 0) - (b.set_position ?? 0))
-            .map((s) => ({ ...s, id: s.id }));
-          grouped.push({
-            isSet:      true,
-            setCode:    sub.set_code,
-            status:     sub.status,
-            uploadedBy: sub.profiles || null,
-            createdAt:  sub.created_at,
-            adminNote:  sub.admin_note,
-            items:      setItems,
-          });
-        }
-      }
-    }
-
+    const grouped = groupSubmissions(allSubs);
     const total     = grouped.length;
     const paginated = grouped.slice((page - 1) * limit, page * limit);
     res.json({ submissions: paginated, total, page, limit });
@@ -447,6 +427,18 @@ router.patch("/submissions/:id/status", async (req, res) => {
       return res.status(400).json({ message: "Status must be 'approved' or 'declined'." });
     }
 
+    const { data: current, error: fetchErr } = await supabase
+      .from("submissions")
+      .select("*")
+      .eq("id", req.params.id)
+      .single();
+    if (fetchErr || !current) return res.status(404).json({ message: "Submission not found." });
+    if (status === "approved") {
+      if (current.status === "approved") return res.status(400).json({ message: "Already approved." });
+      const notReady = notReadyReason(current);
+      if (notReady) return res.status(409).json({ message: notReady });
+    }
+
     const update = { status };
     if (adminNote !== undefined) update.admin_note = String(adminNote).slice(0, 500);
 
@@ -460,8 +452,35 @@ router.patch("/submissions/:id/status", async (req, res) => {
 
     if (status === "approved") await createItemsFromSubmission(submission);
 
-    res.json({ submission: { ...submission, id: submission.id } });
+    res.json({ submission: serializeSubmission(submission) });
   } catch (err) {
+    console.error("Admin submission status error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// Rig submissions can only become items once the worker has packed their atlas.
+function notReadyReason(sub) {
+  if (sub.format !== "rig" || sub.atlas_status === "ready") return null;
+  if (sub.atlas_status === "failed") return `"${sub.name}": atlas packing failed — re-pack it first.`;
+  return `"${sub.name}": atlas is still ${sub.atlas_status || "waiting"} — try again in a moment.`;
+}
+
+// POST /api/admin/submissions/:id/repack — re-run the atlas worker on an item
+router.post("/submissions/:id/repack", async (req, res) => {
+  try {
+    const { data: sub, error } = await supabase
+      .from("submissions")
+      .select("id, format, status")
+      .eq("id", req.params.id)
+      .single();
+    if (error || !sub) return res.status(404).json({ message: "Submission not found." });
+    if (sub.format !== "rig") return res.status(400).json({ message: "Only body-part submissions have an atlas." });
+    if (sub.status === "approved") return res.status(400).json({ message: "Approved items can't be re-packed." });
+    await enqueueAtlas(sub.id);
+    res.json({ success: true, atlasStatus: "queued" });
+  } catch (err) {
+    console.error("Admin repack error:", err);
     res.status(500).json({ message: "Server error." });
   }
 });
@@ -478,6 +497,10 @@ router.patch("/submissions/set/:setCode/status", async (req, res) => {
       .select("*")
       .eq("set_code", req.params.setCode);
     if (fetchErr || !submissions?.length) return res.status(404).json({ message: "Set not found." });
+    if (status === "approved") {
+      const notReady = submissions.map(notReadyReason).find(Boolean);
+      if (notReady) return res.status(409).json({ message: notReady });
+    }
 
     const update = { status };
     if (adminNote !== undefined) update.admin_note = String(adminNote).slice(0, 500);
@@ -485,7 +508,7 @@ router.patch("/submissions/set/:setCode/status", async (req, res) => {
     await supabase.from("submissions").update(update).eq("set_code", req.params.setCode);
 
     if (status === "approved") {
-      await Promise.all(submissions.map(createItemsFromSubmission));
+      await Promise.all(submissions.filter((s) => s.status !== "approved").map(createItemsFromSubmission));
     }
 
     res.json({ success: true, count: submissions.length });

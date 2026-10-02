@@ -1,37 +1,103 @@
 const express = require("express");
 const multer = require("multer");
 const sharp = require("sharp");
+const crypto = require("crypto");
 const { v4: uuidv4 } = require("uuid");
 const requireCreator = require("../middleware/creator");
 const supabase = require("../lib/supabase");
-const { uploadFile } = require("../lib/storage");
-const { CATEGORY_SUBCATEGORIES } = require("../lib/categories");
+const storage = require("../lib/submissionStorage");
+const { decode } = require("../lib/texturePacker");
+const {
+  CANVAS, BODY_PARTS, parseFileName, validateItemParts, partFileToken, itemTypesPayload, MAX_NAME_LENGTH,
+} = require("../lib/itemParts");
+const { serializeSubmission, groupSubmissions } = require("../lib/submissions");
+const { enqueueAtlas, wake: wakeAtlasWorker } = require("../workers/atlasWorker");
 
 const router = express.Router();
 router.use(requireCreator);
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
+const MAX_ITEMS_PER_SUBMIT = 10;
+const MAX_FILES = MAX_ITEMS_PER_SUBMIT * BODY_PARTS.length;
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024, files: MAX_FILES },
+});
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 function isPng(buf) { return buf.length >= 8 && buf.subarray(0, 8).equals(PNG_MAGIC); }
 
-async function uploadVariant(fileBuffer) {
-  const itemId = uuidv4();
+// multer reports a 413-ish error as a thrown MulterError; answer it as JSON.
+function withUpload(handler) {
+  return (req, res, next) => handler(req, res, (err) => {
+    if (!err) return next();
+    const message = err.code === "LIMIT_FILE_SIZE" ? "Each PNG must be 4 MB or smaller."
+      : err.code === "LIMIT_FILE_COUNT" ? `At most ${MAX_FILES} files per upload.`
+      : err.message || "Upload failed.";
+    res.status(400).json({ message });
+  });
+}
 
-  const [webpBuffer, thumbnailBuffer] = await Promise.all([
-    sharp(fileBuffer).webp({ quality: 85 }).toBuffer(),
-    sharp(fileBuffer)
-      .extract({ left: 0, top: 4616, width: 510, height: 510 })
-      .resize(256, 256)
-      .webp({ quality: 85 })
-      .toBuffer(),
-  ]);
+/**
+ * Checks every uploaded file against the naming convention and the 600x900
+ * canvas. Returns { files: [{ part, itemName, itemKey, fileName, buffer }], errors }.
+ */
+async function inspectFiles(files) {
+  const out = [];
+  const errors = [];
+  for (const file of files || []) {
+    const fileName = Buffer.from(file.originalname, "latin1").toString("utf8");
+    const parsed = parseFileName(fileName);
+    if (parsed.error) { errors.push(parsed.error); continue; }
+    if (!isPng(file.buffer)) { errors.push(`"${fileName}" is not a valid PNG.`); continue; }
+    try {
+      const meta = await sharp(file.buffer).metadata();
+      if (meta.width !== CANVAS.width || meta.height !== CANVAS.height) {
+        errors.push(`"${fileName}" is ${meta.width}x${meta.height} — it must be exactly ${CANVAS.width}x${CANVAS.height}.`);
+        continue;
+      }
+      const { trim } = await decode(file.buffer);
+      if (!trim) { errors.push(`"${fileName}" is fully transparent.`); continue; }
+    } catch {
+      errors.push(`"${fileName}" could not be read as an image.`);
+      continue;
+    }
+    out.push({ ...parsed, fileName, buffer: file.buffer });
+  }
+  return { files: out, errors };
+}
 
-  const [imageUrl, thumbnailUrl] = await Promise.all([
-    uploadFile(`items/${itemId}.webp`, webpBuffer, "image/webp"),
-    uploadFile(`item-thumbnails/${itemId}.webp`, thumbnailBuffer, "image/webp"),
-  ]);
+function duplicateParts(files) {
+  const seen = new Set();
+  const dupes = [];
+  for (const f of files) {
+    if (seen.has(f.part)) dupes.push(f.fileName);
+    seen.add(f.part);
+  }
+  return dupes;
+}
 
-  return { itemId, imageUrl, thumbnailUrl };
+async function uploadParts(submissionId, files) {
+  return Promise.all(files.map(async (f) => {
+    const rand = crypto.randomBytes(4).toString("hex");
+    const { path, url } = await storage.upload(`${submissionId}/raw/${f.part}-${rand}.png`, f.buffer, "image/png");
+    return { part: f.part, fileName: f.fileName, path, url };
+  }));
+}
+
+function itemKeyOf(sub) {
+  const first = (sub.parts || [])[0];
+  return first ? parseFileName(first.fileName).itemKey : null;
+}
+
+async function loadOwn(req, res) {
+  const { data: sub, error } = await supabase
+    .from("submissions")
+    .select("*")
+    .eq("id", req.params.id)
+    .eq("uploaded_by", req.userId)
+    .single();
+  if (error || !sub) { res.status(404).json({ message: "Submission not found." }); return null; }
+  return sub;
 }
 
 // GET /api/creator/me
@@ -49,6 +115,11 @@ router.get("/me", async (req, res) => {
   }
 });
 
+// GET /api/creator/item-types — body parts, item types and their required parts
+router.get("/item-types", (req, res) => {
+  res.json({ ...itemTypesPayload(), maxItemsPerSubmit: MAX_ITEMS_PER_SUBMIT });
+});
+
 // GET /api/creator/submissions
 router.get("/submissions", async (req, res) => {
   try {
@@ -63,296 +134,278 @@ router.get("/submissions", async (req, res) => {
       .order("created_at", { ascending: false });
     if (["pending", "approved", "declined"].includes(status)) query = query.eq("status", status);
 
-    const { data: allSubs, error } = await query;
+    const { data, error } = await query;
     if (error) throw error;
 
-    const seen    = new Set();
-    const grouped = [];
-    for (const sub of allSubs || []) {
-      if (!sub.is_set) {
-        grouped.push({ ...sub, id: sub.id });
-      } else {
-        if (!seen.has(sub.set_code)) {
-          seen.add(sub.set_code);
-          const setItems = (allSubs || [])
-            .filter((s) => s.set_code === sub.set_code)
-            .sort((a, b) => (a.set_position ?? 0) - (b.set_position ?? 0))
-            .map((s) => ({ ...s, id: s.id }));
-          grouped.push({
-            isSet:     true,
-            setCode:   sub.set_code,
-            status:    sub.status,
-            adminNote: sub.admin_note,
-            createdAt: sub.created_at,
-            items:     setItems,
-          });
-        }
-      }
-    }
-
+    const grouped   = groupSubmissions(data);
     const total     = grouped.length;
     const paginated = grouped.slice((page - 1) * limit, page * limit);
     res.json({ submissions: paginated, total, page, limit });
+  } catch (err) {
+    console.error("Creator submissions error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// GET /api/creator/submissions/:id
+router.get("/submissions/:id", async (req, res) => {
+  try {
+    const sub = await loadOwn(req, res);
+    if (sub) res.json({ submission: serializeSubmission(sub) });
   } catch (err) {
     res.status(500).json({ message: "Server error." });
   }
 });
 
 // POST /api/creator/submit
-const SINGLE_FIELDS = Array.from({ length: 5 }, (_, i) => ({ name: `image_${i}`, maxCount: 1 }));
-const SET_FIELDS = [];
-for (let item = 0; item < 5; item++) {
-  for (let v = 0; v < 5; v++) SET_FIELDS.push({ name: `image_${item}_${v}`, maxCount: 1 });
-}
-
-router.post("/submit", upload.fields([...SINGLE_FIELDS, ...SET_FIELDS]), async (req, res) => {
+// multipart: files[] named Body-part_Item_name.png, plus
+// manifest = { gender, asSet, items: [{ key, name?, category, subcategory }] }
+// where key is the item segment of the file names (case-insensitive).
+router.post("/submit", withUpload(upload.array("files", MAX_FILES)), async (req, res) => {
+  const uploadedPaths = [];
   try {
-    const { type, gender } = req.body;
+    let manifest;
+    try { manifest = JSON.parse(req.body.manifest || ""); } catch { manifest = null; }
+    if (!manifest || !Array.isArray(manifest.items)) return res.status(400).json({ message: "Missing submission manifest." });
+
+    const { gender } = manifest;
     if (!["male", "female"].includes(gender)) {
       return res.status(400).json({ message: "Gender must be 'male' or 'female'." });
     }
+    if (!manifest.items.length) return res.status(400).json({ message: "Add at least one item." });
+    if (manifest.items.length > MAX_ITEMS_PER_SUBMIT) {
+      return res.status(400).json({ message: `At most ${MAX_ITEMS_PER_SUBMIT} items per submission.` });
+    }
 
-    const files = req.files || {};
+    const { files, errors } = await inspectFiles(req.files);
+    if (errors.length) return res.status(400).json({ message: errors[0], errors });
 
-    if (type === "single") {
-      const { name, category, subcategory } = req.body;
-      if (!name?.trim()) return res.status(400).json({ message: "Name is required." });
-      if (name.trim().length > 40) return res.status(400).json({ message: "Name must be 40 characters or fewer." });
+    const groups = new Map();
+    for (const f of files) {
+      if (!groups.has(f.itemKey)) groups.set(f.itemKey, []);
+      groups.get(f.itemKey).push(f);
+    }
 
-      const allowedSubs = CATEGORY_SUBCATEGORIES[category];
-      if (!allowedSubs) return res.status(400).json({ message: "Invalid category." });
-      if (!allowedSubs.includes(subcategory)) return res.status(400).json({ message: "Invalid subcategory." });
+    const items = [];
+    const seenKeys = new Set();
+    for (const entry of manifest.items) {
+      const key = String(entry.key || "").toLowerCase();
+      if (seenKeys.has(key)) return res.status(400).json({ message: `Item "${entry.key}" is listed twice.` });
+      seenKeys.add(key);
 
-      const variantFiles = [];
-      for (let i = 0; i < 5; i++) {
-        const arr = files[`image_${i}`];
-        if (arr?.[0]) variantFiles.push({ index: i, file: arr[0] });
-      }
-      if (variantFiles.length === 0) return res.status(400).json({ message: "At least one variant image is required." });
-      for (const { file } of variantFiles) {
-        if (!isPng(file.buffer)) return res.status(400).json({ message: "All images must be valid PNG files." });
-      }
+      const group = groups.get(key);
+      if (!group) return res.status(400).json({ message: `No images uploaded for item "${entry.key}".` });
 
-      const submissionId = uuidv4();
-      const groupCode    = uuidv4();
+      const name = String(entry.name ?? group[0].itemName).trim();
+      if (!name) return res.status(400).json({ message: `Item "${entry.key}": name is required.` });
+      if (name.length > MAX_NAME_LENGTH) return res.status(400).json({ message: `Item "${name}": name must be ${MAX_NAME_LENGTH} characters or fewer.` });
 
-      const uploaded = await Promise.all(
-        variantFiles.map(async ({ index, file }) => {
-          const urls = await uploadVariant(file.buffer);
-          return { index, ...urls };
-        })
-      );
-      uploaded.sort((a, b) => a.index - b.index);
-      const variants = uploaded.map(({ itemId, imageUrl, thumbnailUrl }) => ({ itemId, imageUrl, thumbnailUrl }));
+      const dupes = duplicateParts(group);
+      if (dupes.length) return res.status(400).json({ message: `Item "${name}": more than one image for the same body part (${dupes.join(", ")}).` });
 
-      const { data: submission, error } = await supabase
-        .from("submissions")
-        .insert({
-          id:          submissionId,
-          name:        name.trim(),
-          group_code:  groupCode,
-          category,
-          subcategory,
-          gender,
-          variants,
-          uploaded_by: req.userId,
-          is_set:      false,
-        })
-        .select("id, group_code, name, variants")
-        .single();
-      if (error) throw error;
+      const problems = validateItemParts(entry.category, entry.subcategory, group.map((f) => f.part));
+      if (problems.length) return res.status(400).json({ message: `Item "${name}": ${problems.join(" ")}`, errors: problems });
 
-      return res.status(201).json({
-        submission: { id: submission.id, groupCode: submission.group_code, name: submission.name, variantCount: submission.variants.length },
+      items.push({ name, category: entry.category, subcategory: entry.subcategory, files: group });
+    }
+    const orphans = [...groups.keys()].filter((k) => !seenKeys.has(k));
+    if (orphans.length) {
+      return res.status(400).json({ message: `Images for "${orphans.join(", ")}" aren't assigned to an item.` });
+    }
+
+    const asSet   = !!manifest.asSet && items.length > 1;
+    const setCode = asSet ? uuidv4() : null;
+
+    const rows = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const id = uuidv4();
+      const parts = await uploadParts(id, it.files);
+      uploadedPaths.push(...parts.map((p) => p.path));
+      rows.push({
+        id,
+        name:         it.name,
+        group_code:   uuidv4(),
+        category:     it.category,
+        subcategory:  it.subcategory,
+        gender,
+        variants:     [],
+        uploaded_by:  req.userId,
+        is_set:       asSet,
+        set_code:     setCode,
+        set_position: asSet ? i : null,
+        format:       "rig",
+        parts,
+        atlas_status: "queued",
+        atlas_job_id: uuidv4(),
       });
     }
 
-    if (type === "set") {
-      const setCode     = uuidv4();
-      const submissions = [];
+    const { error } = await supabase.from("submissions").insert(rows);
+    if (error) throw error;
+    wakeAtlasWorker();
 
-      for (let itemIdx = 0; itemIdx < 5; itemIdx++) {
-        const itemName     = req.body[`item_${itemIdx}_name`];
-        const itemCategory = req.body[`item_${itemIdx}_category`];
-        const itemSubcat   = req.body[`item_${itemIdx}_subcategory`];
-
-        if (!itemName?.trim()) return res.status(400).json({ message: `Item ${itemIdx + 1}: name is required.` });
-        if (itemName.trim().length > 40) return res.status(400).json({ message: `Item ${itemIdx + 1}: name too long.` });
-
-        const allowedSubs = CATEGORY_SUBCATEGORIES[itemCategory];
-        if (!allowedSubs) return res.status(400).json({ message: `Item ${itemIdx + 1}: invalid category.` });
-        if (!allowedSubs.includes(itemSubcat)) return res.status(400).json({ message: `Item ${itemIdx + 1}: invalid subcategory.` });
-
-        const variantFiles = [];
-        for (let v = 0; v < 5; v++) {
-          const arr = files[`image_${itemIdx}_${v}`];
-          if (!arr?.[0]) return res.status(400).json({ message: `Item ${itemIdx + 1}: all 5 variants are required.` });
-          if (!isPng(arr[0].buffer)) return res.status(400).json({ message: `Item ${itemIdx + 1} variant ${v + 1}: must be a valid PNG.` });
-          variantFiles.push({ index: v, file: arr[0] });
-        }
-
-        const submissionId = uuidv4();
-        const groupCode    = uuidv4();
-
-        const uploaded = await Promise.all(
-          variantFiles.map(async ({ index, file }) => {
-            const urls = await uploadVariant(file.buffer);
-            return { index, ...urls };
-          })
-        );
-        uploaded.sort((a, b) => a.index - b.index);
-        const variants = uploaded.map(({ itemId, imageUrl, thumbnailUrl }) => ({ itemId, imageUrl, thumbnailUrl }));
-
-        submissions.push({
-          id:           submissionId,
-          name:         itemName.trim(),
-          group_code:   groupCode,
-          category:     itemCategory,
-          subcategory:  itemSubcat,
-          gender,
-          variants,
-          uploaded_by:  req.userId,
-          is_set:       true,
-          set_code:     setCode,
-          set_position: itemIdx,
-        });
-      }
-
-      const { error } = await supabase.from("submissions").insert(submissions);
-      if (error) throw error;
-
-      return res.status(201).json({ setCode, count: submissions.length });
-    }
-
-    return res.status(400).json({ message: "type must be 'single' or 'set'." });
+    res.status(201).json({
+      setCode,
+      submissions: rows.map((r) => ({ id: r.id, name: r.name, atlasStatus: r.atlas_status })),
+    });
   } catch (err) {
     console.error("Creator submit error:", err);
+    await storage.remove(uploadedPaths).catch(() => {});
     res.status(500).json({ message: "Server error." });
   }
 });
 
-// PATCH /api/creator/submissions/:id
+// PATCH /api/creator/submissions/:id — rename / change item type
 router.patch("/submissions/:id", async (req, res) => {
   try {
-    const { data: sub, error: fetchErr } = await supabase
-      .from("submissions")
-      .select("*")
-      .eq("id", req.params.id)
-      .eq("uploaded_by", req.userId)
-      .single();
-    if (fetchErr || !sub) return res.status(404).json({ message: "Submission not found." });
+    const sub = await loadOwn(req, res);
+    if (!sub) return;
     if (sub.status === "approved") return res.status(400).json({ message: "Cannot edit an approved submission." });
 
     const { name, category, subcategory } = req.body;
     const update = {};
 
     if (name !== undefined) {
-      if (!name.trim()) return res.status(400).json({ message: "Name cannot be empty." });
-      if (name.trim().length > 40) return res.status(400).json({ message: "Name must be 40 characters or fewer." });
-      update.name = name.trim();
+      const trimmed = String(name).trim();
+      if (!trimmed) return res.status(400).json({ message: "Name cannot be empty." });
+      if (trimmed.length > MAX_NAME_LENGTH) return res.status(400).json({ message: `Name must be ${MAX_NAME_LENGTH} characters or fewer.` });
+      update.name = trimmed;
     }
 
-    const resolvedCategory = category !== undefined ? category : sub.category;
-    if (category !== undefined) {
-      const allowedSubs = CATEGORY_SUBCATEGORIES[category];
-      if (!allowedSubs) return res.status(400).json({ message: "Invalid category." });
-      update.category = category;
-    }
-    if (subcategory !== undefined) {
-      const allowedSubs = CATEGORY_SUBCATEGORIES[resolvedCategory];
-      if (!allowedSubs?.includes(subcategory)) return res.status(400).json({ message: "Invalid subcategory." });
-      update.subcategory = subcategory;
+    const nextCategory    = category ?? sub.category;
+    const nextSubcategory = subcategory ?? sub.subcategory;
+    const typeChanged = nextCategory !== sub.category || nextSubcategory !== sub.subcategory;
+    if (typeChanged) {
+      if (sub.format === "rig") {
+        const problems = validateItemParts(nextCategory, nextSubcategory, (sub.parts || []).map((p) => p.part));
+        if (problems.length) return res.status(400).json({ message: problems.join(" "), errors: problems });
+      }
+      update.category    = nextCategory;
+      update.subcategory = nextSubcategory;
     }
 
     if (sub.status === "declined") update.status = "pending";
 
-    const { data: updated, error: updateErr } = await supabase
+    const { data: updated, error } = await supabase
       .from("submissions")
       .update(update)
-      .eq("id", req.params.id)
+      .eq("id", sub.id)
       .select()
       .single();
-    if (updateErr) throw updateErr;
+    if (error) throw error;
 
-    res.json({ submission: { ...updated, id: updated.id } });
+    // The atlas carries the item's name and layer in its meta — repack.
+    const repack = sub.format === "rig" && (typeChanged || update.name !== undefined);
+    if (repack) await enqueueAtlas(sub.id);
+
+    res.json({ submission: serializeSubmission(repack ? { ...updated, atlas_status: "queued" } : updated) });
   } catch (err) {
+    console.error("Creator edit error:", err);
     res.status(500).json({ message: "Server error." });
   }
 });
 
-// POST /api/creator/submissions/:id/variant/:idx — reupload a variant
-router.post("/submissions/:id/variant/:idx", upload.single("image"), async (req, res) => {
+// POST /api/creator/submissions/:id/parts — add or replace body-part images
+router.post("/submissions/:id/parts", withUpload(upload.array("files", BODY_PARTS.length)), async (req, res) => {
   try {
-    const variantIdx = parseInt(req.params.idx);
-    if (isNaN(variantIdx) || variantIdx < 0 || variantIdx > 4) {
-      return res.status(400).json({ message: "Variant index must be 0-4." });
-    }
-
-    const { data: sub, error: fetchErr } = await supabase
-      .from("submissions")
-      .select("*")
-      .eq("id", req.params.id)
-      .eq("uploaded_by", req.userId)
-      .single();
-    if (fetchErr || !sub) return res.status(404).json({ message: "Submission not found." });
+    const sub = await loadOwn(req, res);
+    if (!sub) return;
+    if (sub.format !== "rig") return res.status(400).json({ message: "Only body-part submissions can be edited this way." });
     if (sub.status === "approved") return res.status(400).json({ message: "Cannot edit an approved submission." });
-    if (!req.file || !isPng(req.file.buffer)) return res.status(400).json({ message: "A valid PNG image is required." });
 
-    const { itemId, imageUrl, thumbnailUrl } = await uploadVariant(req.file.buffer);
+    const { files, errors } = await inspectFiles(req.files);
+    if (errors.length) return res.status(400).json({ message: errors[0], errors });
+    if (!files.length) return res.status(400).json({ message: "Upload at least one PNG." });
 
-    const variants = [...(sub.variants || [])];
-    if (variants[variantIdx]) {
-      variants[variantIdx].itemId       = itemId;
-      variants[variantIdx].imageUrl     = imageUrl;
-      variants[variantIdx].thumbnailUrl = thumbnailUrl;
-    } else {
-      while (variants.length <= variantIdx) variants.push(null);
-      variants[variantIdx] = { itemId, imageUrl, thumbnailUrl };
+    const key = itemKeyOf(sub);
+    const wrong = files.filter((f) => key && f.itemKey !== key);
+    if (wrong.length) {
+      const suffix = sub.parts[0].fileName.slice(sub.parts[0].fileName.indexOf("_"));
+      return res.status(400).json({ message: `"${wrong[0].fileName}" belongs to a different item — this item's files end in "${suffix}".` });
     }
+    const dupes = duplicateParts(files);
+    if (dupes.length) return res.status(400).json({ message: `More than one image for the same body part (${dupes.join(", ")}).` });
 
-    const update = { variants };
+    const replaced = new Set(files.map((f) => f.part));
+    const merged   = [...(sub.parts || []).filter((p) => !replaced.has(p.part)), ...files.map((f) => ({ part: f.part }))];
+    const problems = validateItemParts(sub.category, sub.subcategory, merged.map((p) => p.part));
+    if (problems.length) return res.status(400).json({ message: problems.join(" "), errors: problems });
+
+    const uploaded = await uploadParts(sub.id, files);
+    const parts = [...(sub.parts || []).filter((p) => !replaced.has(p.part)), ...uploaded];
+
+    const update = { parts };
     if (sub.status === "declined") update.status = "pending";
+    const { data: updated, error } = await supabase.from("submissions").update(update).eq("id", sub.id).select().single();
+    if (error) throw error;
+    await enqueueAtlas(sub.id);
 
-    await supabase.from("submissions").update(update).eq("id", sub.id);
-    res.json({ variant: { index: variantIdx, imageUrl, thumbnailUrl } });
+    res.json({ submission: serializeSubmission({ ...updated, atlas_status: "queued" }) });
   } catch (err) {
-    console.error("Reupload variant error:", err);
+    console.error("Creator parts upload error:", err);
     res.status(500).json({ message: "Server error." });
   }
 });
 
-// DELETE /api/creator/submissions/:id/variant/:idx
-router.delete("/submissions/:id/variant/:idx", async (req, res) => {
+// DELETE /api/creator/submissions/:id/parts/:part — drop an optional body part
+router.delete("/submissions/:id/parts/:part", async (req, res) => {
   try {
-    const variantIdx = parseInt(req.params.idx);
-
-    const { data: sub, error: fetchErr } = await supabase
-      .from("submissions")
-      .select("*")
-      .eq("id", req.params.id)
-      .eq("uploaded_by", req.userId)
-      .single();
-    if (fetchErr || !sub) return res.status(404).json({ message: "Submission not found." });
+    const sub = await loadOwn(req, res);
+    if (!sub) return;
+    if (sub.format !== "rig") return res.status(400).json({ message: "Only body-part submissions can be edited this way." });
     if (sub.status === "approved") return res.status(400).json({ message: "Cannot edit an approved submission." });
 
-    const variants = [...(sub.variants || [])];
-    if (isNaN(variantIdx) || !variants[variantIdx]) {
-      return res.status(404).json({ message: "Variant not found." });
-    }
-    if (sub.is_set && variants.length <= 5) {
-      return res.status(400).json({ message: "Set items must keep all 5 variants." });
-    }
-    if (!sub.is_set && variants.length <= 1) {
-      return res.status(400).json({ message: "Must keep at least one variant." });
+    const parts = (sub.parts || []).filter((p) => p.part !== req.params.part);
+    if (parts.length === (sub.parts || []).length) return res.status(404).json({ message: "Body part not found." });
+    const problems = validateItemParts(sub.category, sub.subcategory, parts.map((p) => p.part));
+    if (problems.length) {
+      return res.status(400).json({ message: `${partFileToken(req.params.part)} can't be removed: ${problems.join(" ")}` });
     }
 
-    variants.splice(variantIdx, 1);
-    const update = { variants };
+    const update = { parts };
     if (sub.status === "declined") update.status = "pending";
+    const { data: updated, error } = await supabase.from("submissions").update(update).eq("id", sub.id).select().single();
+    if (error) throw error;
+    await enqueueAtlas(sub.id);
 
-    await supabase.from("submissions").update(update).eq("id", sub.id);
-    res.json({ success: true });
+    res.json({ submission: serializeSubmission({ ...updated, atlas_status: "queued" }) });
   } catch (err) {
+    console.error("Creator part delete error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// DELETE /api/creator/submissions/:id — withdraw (a set member withdraws the whole set)
+router.delete("/submissions/:id", async (req, res) => {
+  try {
+    const sub = await loadOwn(req, res);
+    if (!sub) return;
+
+    let rows = [sub];
+    if (sub.is_set && sub.set_code) {
+      const { data, error } = await supabase
+        .from("submissions")
+        .select("id, status")
+        .eq("set_code", sub.set_code)
+        .eq("uploaded_by", req.userId);
+      if (error) throw error;
+      rows = data || [sub];
+    }
+    if (rows.some((r) => r.status === "approved")) {
+      return res.status(400).json({ message: "Approved submissions can't be withdrawn." });
+    }
+
+    const ids = rows.map((r) => r.id);
+    const { error } = await supabase.from("submissions").delete().in("id", ids);
+    if (error) throw error;
+
+    for (const id of ids) {
+      storage.listSubmissionFiles(id).then(storage.remove).catch((e) => console.warn("Submission file cleanup failed:", e.message));
+    }
+    res.json({ success: true, deleted: ids.length });
+  } catch (err) {
+    console.error("Creator delete error:", err);
     res.status(500).json({ message: "Server error." });
   }
 });
