@@ -39,12 +39,13 @@ function withUpload(handler) {
 
 /**
  * Checks every uploaded file against the naming convention and the 600x900
- * canvas. Returns { files: [{ part, itemName, itemKey, fileName, buffer }], errors }.
+ * canvas. Returns { files: [{ index, part, itemName, fileName, buffer }], errors },
+ * `index` being the file's position in the upload.
  */
 async function inspectFiles(files) {
   const out = [];
   const errors = [];
-  for (const file of files || []) {
+  for (const [index, file] of (files || []).entries()) {
     const fileName = Buffer.from(file.originalname, "latin1").toString("utf8");
     const parsed = parseFileName(fileName);
     if (parsed.error) { errors.push(parsed.error); continue; }
@@ -61,7 +62,7 @@ async function inspectFiles(files) {
       errors.push(`"${fileName}" could not be read as an image.`);
       continue;
     }
-    out.push({ ...parsed, fileName, buffer: file.buffer });
+    out.push({ ...parsed, index, fileName, buffer: file.buffer });
   }
   return { files: out, errors };
 }
@@ -82,11 +83,6 @@ async function uploadParts(submissionId, files) {
     const { path, url } = await storage.upload(`${submissionId}/raw/${f.part}-${rand}.png`, f.buffer, "image/png");
     return { part: f.part, fileName: f.fileName, path, url };
   }));
-}
-
-function itemKeyOf(sub) {
-  const first = (sub.parts || [])[0];
-  return first ? parseFileName(first.fileName).itemKey : null;
 }
 
 async function loadOwn(req, res) {
@@ -158,9 +154,10 @@ router.get("/submissions/:id", async (req, res) => {
 });
 
 // POST /api/creator/submit
-// multipart: files[] named Body-part_Item_name.png, plus
-// manifest = { gender, asSet, items: [{ key, name?, category, subcategory }] }
-// where key is the item segment of the file names (case-insensitive).
+// multipart: files[] named Name-body_part.png, plus
+// manifest = { gender, asSet, items: [{ name, category, subcategory, files }] }
+// where files are the positions in files[] of the item's pieces. Every file
+// belongs to exactly one item.
 router.post("/submit", withUpload(upload.array("files", MAX_FILES)), async (req, res) => {
   const uploadedPaths = [];
   try {
@@ -180,24 +177,23 @@ router.post("/submit", withUpload(upload.array("files", MAX_FILES)), async (req,
     const { files, errors } = await inspectFiles(req.files);
     if (errors.length) return res.status(400).json({ message: errors[0], errors });
 
-    const groups = new Map();
-    for (const f of files) {
-      if (!groups.has(f.itemKey)) groups.set(f.itemKey, []);
-      groups.get(f.itemKey).push(f);
-    }
-
+    const byIndex = new Map(files.map((f) => [f.index, f]));
     const items = [];
-    const seenKeys = new Set();
-    for (const entry of manifest.items) {
-      const key = String(entry.key || "").toLowerCase();
-      if (seenKeys.has(key)) return res.status(400).json({ message: `Item "${entry.key}" is listed twice.` });
-      seenKeys.add(key);
-
-      const group = groups.get(key);
-      if (!group) return res.status(400).json({ message: `No images uploaded for item "${entry.key}".` });
+    const claimed = new Set();
+    for (const [n, entry] of manifest.items.entries()) {
+      const indices = Array.isArray(entry.files) ? entry.files : [];
+      const group = [];
+      for (const i of indices) {
+        const f = byIndex.get(i);
+        if (!f) return res.status(400).json({ message: `Item ${n + 1} lists an image that wasn't uploaded.` });
+        if (claimed.has(i)) return res.status(400).json({ message: `"${f.fileName}" is listed under more than one item.` });
+        claimed.add(i);
+        group.push(f);
+      }
+      if (!group.length) return res.status(400).json({ message: `Item ${n + 1} has no images.` });
 
       const name = String(entry.name ?? group[0].itemName).trim();
-      if (!name) return res.status(400).json({ message: `Item "${entry.key}": name is required.` });
+      if (!name) return res.status(400).json({ message: `Item ${n + 1}: name is required.` });
       if (name.length > MAX_NAME_LENGTH) return res.status(400).json({ message: `Item "${name}": name must be ${MAX_NAME_LENGTH} characters or fewer.` });
 
       const dupes = duplicateParts(group);
@@ -208,9 +204,9 @@ router.post("/submit", withUpload(upload.array("files", MAX_FILES)), async (req,
 
       items.push({ name, category: entry.category, subcategory: entry.subcategory, files: group });
     }
-    const orphans = [...groups.keys()].filter((k) => !seenKeys.has(k));
+    const orphans = files.filter((f) => !claimed.has(f.index));
     if (orphans.length) {
-      return res.status(400).json({ message: `Images for "${orphans.join(", ")}" aren't assigned to an item.` });
+      return res.status(400).json({ message: `"${orphans[0].fileName}" isn't assigned to an item.` });
     }
 
     const asSet   = !!manifest.asSet && items.length > 1;
@@ -318,12 +314,6 @@ router.post("/submissions/:id/parts", withUpload(upload.array("files", BODY_PART
     if (errors.length) return res.status(400).json({ message: errors[0], errors });
     if (!files.length) return res.status(400).json({ message: "Upload at least one PNG." });
 
-    const key = itemKeyOf(sub);
-    const wrong = files.filter((f) => key && f.itemKey !== key);
-    if (wrong.length) {
-      const suffix = sub.parts[0].fileName.slice(sub.parts[0].fileName.indexOf("_"));
-      return res.status(400).json({ message: `"${wrong[0].fileName}" belongs to a different item — this item's files end in "${suffix}".` });
-    }
     const dupes = duplicateParts(files);
     if (dupes.length) return res.status(400).json({ message: `More than one image for the same body part (${dupes.join(", ")}).` });
 

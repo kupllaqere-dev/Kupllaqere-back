@@ -92,8 +92,8 @@ async function packSubmission(sub) {
   if (!parts.length) throw new Error("Submission has no body-part images.");
 
   // Frames are named after the rig's own atlas frames ("Left_Upper_Arm.png")
-  // so the game can look each one up by body part, and listed in the rig's
-  // draw order, which is also how the thumbnail stacks them.
+  // so the game can look each one up by body part, and listed in clothing
+  // the body's own slot order, which is also how the thumbnail stacks them.
   parts.sort((a, b) => DRAW_ORDER.indexOf(a.part) - DRAW_ORDER.indexOf(b.part));
   const sprites = await Promise.all(parts.map(async (p) => ({
     name:   `${p.part}.png`,
@@ -104,7 +104,7 @@ async function packSubmission(sub) {
   const { png, json, frames, width, height } = await packAtlas(sprites, {
     imageName: "atlas.png",
     meta: {
-      rig:    "finalwalk",
+      rig:    "qifsha",
       canvas: CANVAS,
       item: {
         submissionId: sub.id,
