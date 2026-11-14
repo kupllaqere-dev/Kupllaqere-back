@@ -16,7 +16,9 @@ const { v4: uuidv4 } = require("uuid");
 const supabase = require("../lib/supabase");
 const storage = require("../lib/submissionStorage");
 const { packAtlas, composeThumbnail } = require("../lib/texturePacker");
-const { BODY_PARTS, DRAW_ORDER, CANVAS, layerOf } = require("../lib/itemParts");
+const {
+  VIEWS, VIEW_DRAW_ORDER, DEFAULT_VIEW, CANVAS, viewHasPart, garmentFrameName, layerOf,
+} = require("../lib/itemParts");
 
 const POLL_MS      = Number(process.env.ATLAS_WORKER_POLL_MS) || 5000;
 const STALE_MS     = 5 * 60 * 1000; // a 'packing' claim older than this is assumed dead
@@ -88,15 +90,21 @@ async function claimNext() {
 }
 
 async function packSubmission(sub) {
-  const parts = (sub.parts || []).filter((p) => BODY_PARTS.includes(p.part));
+  // Parts from before there were views are side-on.
+  const parts = (sub.parts || [])
+    .map((p) => ({ ...p, view: p.view || DEFAULT_VIEW }))
+    .filter((p) => viewHasPart(p.view, p.part));
   if (!parts.length) throw new Error("Submission has no body-part images.");
 
-  // Frames are named after the rig's own atlas frames ("Left_Upper_Arm.png")
-  // so the game can look each one up by body part, and listed in clothing
-  // the body's own slot order, which is also how the thumbnail stacks them.
-  parts.sort((a, b) => DRAW_ORDER.indexOf(a.part) - DRAW_ORDER.indexOf(b.part));
+  // Frames are named after the rig's own atlas frames ("Left_Upper_Arm.png"),
+  // prefixed by view for front and back ("front/Left_Upper_Arm.png"), so the
+  // game can look each one up by view and body part. They're listed view by
+  // view, each in that rig's slot order, which is also how the thumbnail
+  // stacks them.
+  const rank = (p) => VIEWS.indexOf(p.view) * 100 + VIEW_DRAW_ORDER[p.view].indexOf(p.part);
+  parts.sort((a, b) => rank(a) - rank(b));
   const sprites = await Promise.all(parts.map(async (p) => ({
-    name:   `${p.part}.png`,
+    name:   `${garmentFrameName(p.view, p.part)}.png`,
     buffer: await storage.download(p.path),
   })));
 
@@ -104,7 +112,8 @@ async function packSubmission(sub) {
   const { png, json, frames, width, height } = await packAtlas(sprites, {
     imageName: "atlas.png",
     meta: {
-      rig:    "qifsha",
+      rig:    "Female",
+      views:  [...new Set(parts.map((p) => p.view))],
       canvas: CANVAS,
       item: {
         submissionId: sub.id,
@@ -120,7 +129,12 @@ async function packSubmission(sub) {
       throw new Error(`${f.filename} is ${f.sourceSize.w}x${f.sourceSize.h}, expected ${CANVAS.width}x${CANVAS.height}.`);
     }
   }
-  const thumbnail = await composeThumbnail(frames);
+  // The thumbnail shows one view — side when the item has it.
+  const thumbView = parts[0].view;
+  const thumbnail = await composeThumbnail(frames.filter((f) => {
+    const name = f.filename.replace(/\.png$/, "");
+    return name === garmentFrameName(thumbView, name.split("/").pop());
+  }));
 
   const [atlasPng, atlasJson, thumb] = await Promise.all([
     storage.upload(`${jobDir}/atlas.png`, png, "image/png"),

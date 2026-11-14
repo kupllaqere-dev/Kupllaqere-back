@@ -8,7 +8,8 @@ const supabase = require("../lib/supabase");
 const storage = require("../lib/submissionStorage");
 const { decode } = require("../lib/texturePacker");
 const {
-  CANVAS, BODY_PARTS, parseFileName, validateItemParts, partFileToken, itemTypesPayload, MAX_NAME_LENGTH,
+  CANVAS, VIEWS, VIEW_PARTS, DEFAULT_VIEW, viewHasPart,
+  parseFileName, validateItemParts, partFileToken, itemTypesPayload, MAX_NAME_LENGTH,
 } = require("../lib/itemParts");
 const { serializeSubmission, groupSubmissions } = require("../lib/submissions");
 const { enqueueAtlas, wake: wakeAtlasWorker } = require("../workers/atlasWorker");
@@ -17,7 +18,9 @@ const router = express.Router();
 router.use(requireCreator);
 
 const MAX_ITEMS_PER_SUBMIT = 10;
-const MAX_FILES = MAX_ITEMS_PER_SUBMIT * BODY_PARTS.length;
+// One piece per body part per view, per item.
+const MAX_PIECES_PER_ITEM = Object.values(VIEW_PARTS).reduce((n, parts) => n + parts.length, 0);
+const MAX_FILES = MAX_ITEMS_PER_SUBMIT * MAX_PIECES_PER_ITEM;
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -37,18 +40,29 @@ function withUpload(handler) {
   });
 }
 
+/** Which view a stored part is for — parts from before views were side-on. */
+const viewOf = (p) => p.view || DEFAULT_VIEW;
+const pieceKey = (p) => `${viewOf(p)}/${p.part}`;
+
 /**
  * Checks every uploaded file against the naming convention and the 600x900
- * canvas. Returns { files: [{ index, part, itemName, fileName, buffer }], errors },
- * `index` being the file's position in the upload.
+ * canvas. Returns { files: [{ index, view, part, itemName, fileName, buffer }], errors },
+ * `index` being the file's position in the upload. A view in the file name
+ * wins; otherwise `viewFor(index)` (what the portal sent), else side.
  */
-async function inspectFiles(files) {
+async function inspectFiles(files, viewFor = () => null) {
   const out = [];
   const errors = [];
   for (const [index, file] of (files || []).entries()) {
     const fileName = Buffer.from(file.originalname, "latin1").toString("utf8");
     const parsed = parseFileName(fileName);
     if (parsed.error) { errors.push(parsed.error); continue; }
+    const view = parsed.view || viewFor(index) || DEFAULT_VIEW;
+    if (!VIEWS.includes(view)) { errors.push(`"${fileName}": unknown view "${view}".`); continue; }
+    if (!viewHasPart(view, parsed.part)) {
+      errors.push(`"${fileName}": the ${view} view has no ${partFileToken(parsed.part)}.`);
+      continue;
+    }
     if (!isPng(file.buffer)) { errors.push(`"${fileName}" is not a valid PNG.`); continue; }
     try {
       const meta = await sharp(file.buffer).metadata();
@@ -62,7 +76,7 @@ async function inspectFiles(files) {
       errors.push(`"${fileName}" could not be read as an image.`);
       continue;
     }
-    out.push({ ...parsed, index, fileName, buffer: file.buffer });
+    out.push({ ...parsed, view, index, fileName, buffer: file.buffer });
   }
   return { files: out, errors };
 }
@@ -71,8 +85,8 @@ function duplicateParts(files) {
   const seen = new Set();
   const dupes = [];
   for (const f of files) {
-    if (seen.has(f.part)) dupes.push(f.fileName);
-    seen.add(f.part);
+    if (seen.has(pieceKey(f))) dupes.push(f.fileName);
+    seen.add(pieceKey(f));
   }
   return dupes;
 }
@@ -80,8 +94,8 @@ function duplicateParts(files) {
 async function uploadParts(submissionId, files) {
   return Promise.all(files.map(async (f) => {
     const rand = crypto.randomBytes(4).toString("hex");
-    const { path, url } = await storage.upload(`${submissionId}/raw/${f.part}-${rand}.png`, f.buffer, "image/png");
-    return { part: f.part, fileName: f.fileName, path, url };
+    const { path, url } = await storage.upload(`${submissionId}/raw/${f.view}-${f.part}-${rand}.png`, f.buffer, "image/png");
+    return { view: f.view, part: f.part, fileName: f.fileName, path, url };
   }));
 }
 
@@ -155,9 +169,10 @@ router.get("/submissions/:id", async (req, res) => {
 
 // POST /api/creator/submit
 // multipart: files[] named Name-body_part.png, plus
-// manifest = { gender, asSet, items: [{ name, category, subcategory, files }] }
-// where files are the positions in files[] of the item's pieces. Every file
-// belongs to exactly one item.
+// manifest = { gender, asSet, items: [{ name, category, subcategory, files, views }] }
+// where files are the positions in files[] of the item's pieces, and views
+// (optional, same order) the view each is for when its name doesn't say.
+// Every file belongs to exactly one item.
 router.post("/submit", withUpload(upload.array("files", MAX_FILES)), async (req, res) => {
   const uploadedPaths = [];
   try {
@@ -174,7 +189,13 @@ router.post("/submit", withUpload(upload.array("files", MAX_FILES)), async (req,
       return res.status(400).json({ message: `At most ${MAX_ITEMS_PER_SUBMIT} items per submission.` });
     }
 
-    const { files, errors } = await inspectFiles(req.files);
+    const manifestViews = new Map();
+    for (const entry of manifest.items) {
+      if (!Array.isArray(entry.files) || !Array.isArray(entry.views)) continue;
+      entry.files.forEach((i, k) => { if (typeof entry.views[k] === "string") manifestViews.set(i, entry.views[k]); });
+    }
+
+    const { files, errors } = await inspectFiles(req.files, (i) => manifestViews.get(i));
     if (errors.length) return res.status(400).json({ message: errors[0], errors });
 
     const byIndex = new Map(files.map((f) => [f.index, f]));
@@ -197,7 +218,7 @@ router.post("/submit", withUpload(upload.array("files", MAX_FILES)), async (req,
       if (name.length > MAX_NAME_LENGTH) return res.status(400).json({ message: `Item "${name}": name must be ${MAX_NAME_LENGTH} characters or fewer.` });
 
       const dupes = duplicateParts(group);
-      if (dupes.length) return res.status(400).json({ message: `Item "${name}": more than one image for the same body part (${dupes.join(", ")}).` });
+      if (dupes.length) return res.status(400).json({ message: `Item "${name}": more than one image for the same body part and view (${dupes.join(", ")}).` });
 
       const problems = validateItemParts(entry.category, entry.subcategory, group.map((f) => f.part));
       if (problems.length) return res.status(400).json({ message: `Item "${name}": ${problems.join(" ")}`, errors: problems });
@@ -302,28 +323,30 @@ router.patch("/submissions/:id", async (req, res) => {
   }
 });
 
-// POST /api/creator/submissions/:id/parts — add or replace body-part images
-router.post("/submissions/:id/parts", withUpload(upload.array("files", BODY_PARTS.length)), async (req, res) => {
+// POST /api/creator/submissions/:id/parts — add or replace body-part images.
+// multipart: files[], plus an optional `view` for files whose name doesn't say.
+router.post("/submissions/:id/parts", withUpload(upload.array("files", MAX_PIECES_PER_ITEM)), async (req, res) => {
   try {
     const sub = await loadOwn(req, res);
     if (!sub) return;
     if (sub.format !== "rig") return res.status(400).json({ message: "Only body-part submissions can be edited this way." });
     if (sub.status === "approved") return res.status(400).json({ message: "Cannot edit an approved submission." });
 
-    const { files, errors } = await inspectFiles(req.files);
+    const { files, errors } = await inspectFiles(req.files, () => req.body.view || null);
     if (errors.length) return res.status(400).json({ message: errors[0], errors });
     if (!files.length) return res.status(400).json({ message: "Upload at least one PNG." });
 
     const dupes = duplicateParts(files);
-    if (dupes.length) return res.status(400).json({ message: `More than one image for the same body part (${dupes.join(", ")}).` });
+    if (dupes.length) return res.status(400).json({ message: `More than one image for the same body part and view (${dupes.join(", ")}).` });
 
-    const replaced = new Set(files.map((f) => f.part));
-    const merged   = [...(sub.parts || []).filter((p) => !replaced.has(p.part)), ...files.map((f) => ({ part: f.part }))];
+    const replaced = new Set(files.map(pieceKey));
+    const kept     = (sub.parts || []).filter((p) => !replaced.has(pieceKey(p)));
+    const merged   = [...kept, ...files.map((f) => ({ view: f.view, part: f.part }))];
     const problems = validateItemParts(sub.category, sub.subcategory, merged.map((p) => p.part));
     if (problems.length) return res.status(400).json({ message: problems.join(" "), errors: problems });
 
     const uploaded = await uploadParts(sub.id, files);
-    const parts = [...(sub.parts || []).filter((p) => !replaced.has(p.part)), ...uploaded];
+    const parts = [...kept, ...uploaded];
 
     const update = { parts };
     if (sub.status === "declined") update.status = "pending";
@@ -338,7 +361,8 @@ router.post("/submissions/:id/parts", withUpload(upload.array("files", BODY_PART
   }
 });
 
-// DELETE /api/creator/submissions/:id/parts/:part — drop an optional body part
+// DELETE /api/creator/submissions/:id/parts/:part?view=front — drop a body part
+// from one view (side when no view is given)
 router.delete("/submissions/:id/parts/:part", async (req, res) => {
   try {
     const sub = await loadOwn(req, res);
@@ -346,7 +370,8 @@ router.delete("/submissions/:id/parts/:part", async (req, res) => {
     if (sub.format !== "rig") return res.status(400).json({ message: "Only body-part submissions can be edited this way." });
     if (sub.status === "approved") return res.status(400).json({ message: "Cannot edit an approved submission." });
 
-    const parts = (sub.parts || []).filter((p) => p.part !== req.params.part);
+    const view  = String(req.query.view || DEFAULT_VIEW);
+    const parts = (sub.parts || []).filter((p) => pieceKey(p) !== `${view}/${req.params.part}`);
     if (parts.length === (sub.parts || []).length) return res.status(404).json({ message: "Body part not found." });
     const problems = validateItemParts(sub.category, sub.subcategory, parts.map((p) => p.part));
     if (problems.length) {

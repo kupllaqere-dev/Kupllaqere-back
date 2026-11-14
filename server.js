@@ -54,18 +54,18 @@ function normalizeMap(value) {
   return MAP_IDS.includes(value) ? value : DEFAULT_MAP;
 }
 
-// Maps nobody shares. A farm belongs to the player standing in it, so its room
-// is keyed by owner: you get your own crops, your own plot state and your own
-// quiet. Drop a map from this set to make it communal again.
-const PRIVATE_MAPS = new Set(["farm"]);
+// Maps nobody shares: a map listed here gets a room per player, keyed by owner.
+// Empty for now — the Farm used to be private, but its beds are communal (see
+// lib/farm.js), so everyone standing there shares one room.
+const PRIVATE_MAPS = new Set();
 
 function mapRoom(mapId, ownerKey) {
   return PRIVATE_MAPS.has(mapId) ? `map:${mapId}:${ownerKey}` : `map:${mapId}`;
 }
 
 /**
- * The room a player is in. Signed-out players still get a farm to themselves —
- * keyed by socket, since there's no account to key it to.
+ * The room a player is in. Signed-out players in a private map get a room to
+ * themselves — keyed by socket, since there's no account to key it to.
  */
 function roomOf(player) {
   return mapRoom(player.map, player.userId || `anon:${player.id}`);
@@ -263,17 +263,17 @@ function sendSeedState(socket, mapId) {
 }
 
 // Chat is scoped to the room you're in, so history is kept per room — a shared
-// map has one, and each private farm has its own.
+// map has one, and each private map room has its own.
 const chatHistory = new Map();
 const MAX_CHAT_HISTORY = 50;
 
 /**
  * Drops the chat backlog for a room once the last occupant leaves. Private
- * farms are created per player, so without this their histories would pile up
- * for the life of the process.
+ * map rooms ("map:<id>:<owner>") are created per player, so without this their
+ * histories would pile up for the life of the process.
  */
 function forgetIfEmpty(room) {
-  if (!room.startsWith("map:farm:")) return;
+  if (room.split(":").length < 3) return;
   for (const p of players.values()) if (roomOf(p) === room) return;
   chatHistory.delete(room);
 }
