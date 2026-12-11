@@ -19,7 +19,9 @@ const guestBookRoutes = require("./routes/guestbook");
 const seedRoutes = require("./routes/seeds");
 const consumableRoutes = require("./routes/consumables");
 const farmRoutes = require("./routes/farm");
-const questRoutes = require("./routes/quests");
+const npcRoutes = require("./routes/npcs");
+const adminNpcRoutes = require("./routes/adminNpcs");
+const adminQuestRoutes = require("./routes/adminQuests");
 const devRoutes = require("./routes/dev");
 const { router: guestbookStickerRoutes, VALID_ASSET_IDS: STICKER_ASSET_IDS, MAX_STICKERS } = require("./routes/guestbook-stickers");
 const platformForumRoutes = require("./platform/routes/forum");
@@ -36,8 +38,8 @@ const online = require("./lib/online");
 const { SeedSpawner } = require("./lib/seedSpawner");
 const { grantSeed } = require("./lib/seedInventory");
 const { register: registerRealtime } = require("./lib/realtime");
-const { trackQuestEvent } = require("./lib/quests");
 const { startAtlasWorker } = require("./workers/atlasWorker");
+const mining = require("./lib/mining");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -45,7 +47,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // Each map is its own socket.io room: presence, movement, outfits and chat are
 // only ever broadcast to the room the sender is standing in. Must stay in sync
 // with the client's MAPS registry (fv-game/src/game/MapManager.js).
-const MAP_IDS = ["garden", "plaza", "beach", "pool", "ruins", "castle", "graveyard", "farm"];
+const { MAP_IDS } = require("./lib/maps");
 const DEFAULT_MAP = "garden";
 // The map seeds drop in. They are sown in the Farm's planter.
 const SEED_MAP = "garden";
@@ -191,6 +193,43 @@ function removeUserSocket(userId, socketId) {
   return false;
 }
 
+/**
+ * Resolves the account a socket really belongs to. Returns the verified user
+ * id, or null when there's no token, it's invalid/expired, or it belongs to a
+ * different account than the one the client claimed.
+ */
+async function verifySocketUser(token, claimedUserId) {
+  if (!token || typeof token !== "string") {
+    if (claimedUserId) console.warn(`Socket join claimed user ${claimedUserId} without a token; treating as signed out`);
+    return null;
+  }
+  try {
+    const { data, error } = await supabase.auth.getUser(token);
+    const verifiedId = data?.user?.id;
+    if (error || !verifiedId) {
+      console.warn("Socket join with an invalid token; treating as signed out");
+      return null;
+    }
+    if (claimedUserId && String(claimedUserId) !== String(verifiedId)) {
+      console.warn(`Socket join claimed user ${claimedUserId} but token belongs to ${verifiedId}; rejecting claim`);
+      return null;
+    }
+    return verifiedId;
+  } catch (err) {
+    console.error("Socket token verification failed:", err);
+    return null;
+  }
+}
+
+/** Where a signed-in player is standing, from the server's own record of their socket. */
+function presenceOf(userId) {
+  for (const sid of socketsForUser(userId)) {
+    const p = players.get(sid);
+    if (p) return { map: p.map, x: p.x, y: p.y };
+  }
+  return null;
+}
+
 function socketsForUser(userId) {
   if (!userId) return [];
   const set = userIdToSocketIds.get(String(userId));
@@ -227,10 +266,6 @@ async function resolveChessGame(winnerSocketId, loserSocketId, endedBy, loserUse
   } catch (err) {
     console.error("Chess rating update failed:", err);
   }
-
-  for (const uid of [winnerId, loserId]) {
-    if (uid) void trackQuestEvent(uid, "chess_play");
-  }
 }
 
 // Draws just record the game; no rating changes.
@@ -243,10 +278,6 @@ async function resolveChessDraw(socketIdA, socketIdB) {
     await supabase.from("chess_games").insert({ winner_id: null, loser_id: null, is_draw: true, ended_by: "draw" });
   } catch (err) {
     console.error("Chess draw record failed:", err);
-  }
-
-  for (const uid of [players.get(socketIdA)?.userId, players.get(socketIdB)?.userId]) {
-    if (uid) void trackQuestEvent(uid, "chess_play");
   }
 }
 
@@ -290,7 +321,7 @@ function historyFor(room) {
 app.locals.io = io;
 app.locals.socketsForUser = socketsForUser;
 // Same handles for the libs under lib/, which are called without a request.
-registerRealtime(io, socketsForUser);
+registerRealtime(io, socketsForUser, presenceOf);
 app.locals.players = players;
 
 // Routes
@@ -301,6 +332,9 @@ app.use("/api/soulmate", soulMateRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/mail", mailRoutes);
 app.use("/api/system-mail", systemMailRoutes);
+// Mounted before the generic /api/admin router so its paths aren't shadowed.
+app.use("/api/admin/npcs", adminNpcRoutes);
+app.use("/api/admin/quests", adminQuestRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/creator", creatorRoutes);
 app.use("/api/store", storeRoutes);
@@ -309,7 +343,7 @@ app.use("/api/guestbook", guestBookRoutes);
 app.use("/api/seeds", seedRoutes);
 app.use("/api/consumables", consumableRoutes);
 app.use("/api/farm", farmRoutes);
-app.use("/api/quests", questRoutes);
+app.use("/api/npcs", npcRoutes);
 app.use("/api/dev", devRoutes);
 app.use("/api/guestbook-stickers", guestbookStickerRoutes);
 app.use("/api/platform/forum", platformForumRoutes);
@@ -328,7 +362,14 @@ app.get("/", (req, res) => {
 io.on("connection", (socket) => {
   console.log(`Player connected: ${socket.id}`);
 
-  socket.on("player:join", async (data) => {
+  socket.on("player:join", async (rawData) => {
+    const data = { ...(rawData || {}) };
+    // Never trust a client-supplied userId: it is only accepted when the
+    // Supabase access token sent alongside it belongs to that same user.
+    // Everything keyed on player.userId (mining, rewards) relies on it.
+    data.userId = await verifySocketUser(data.token, data.userId);
+    delete data.token;
+
     const player = {
       id:            socket.id,
       userId:        data.userId || null,
@@ -433,7 +474,7 @@ io.on("connection", (socket) => {
     socket.emit("game:state", { you: player, map: player.map, players: playersWith(player) });
     socket.to(roomOf(player)).emit("player:joined", player);
     sendSeedState(socket, player.map);
-    if (player.userId) void trackQuestEvent(player.userId, `visit_map:${player.map}`);
+    if (player.map === mining.MINE_MAP) void mining.sendState(player.userId);
 
     console.log(`${player.name} joined ${player.map} (${players.size} players online)`);
   });
@@ -449,6 +490,8 @@ io.on("connection", (socket) => {
 
     const prevMap = player.map;
     const prevRoom = roomOf(player);
+    // Mining only runs while you stand in the Mine.
+    if (prevMap === mining.MINE_MAP && player.userId) void mining.stop(player.userId, socket.id);
     socket.leave(prevRoom);
     socket.to(prevRoom).emit("player:left", { id: socket.id });
     forgetIfEmpty(prevRoom);
@@ -461,7 +504,7 @@ io.on("connection", (socket) => {
     socket.emit("map:changed", { map: nextMap, players: playersWith(player) });
     socket.to(roomOf(player)).emit("player:joined", player);
     sendSeedState(socket, nextMap);
-    if (player.userId) void trackQuestEvent(player.userId, `visit_map:${nextMap}`);
+    if (nextMap === mining.MINE_MAP) void mining.sendState(player.userId);
 
     console.log(`${player.name} moved ${prevMap} -> ${nextMap}`);
   });
@@ -510,7 +553,6 @@ io.on("connection", (socket) => {
       if (history.length > MAX_CHAT_HISTORY) history.shift();
     }
     io.to(roomOf(player)).emit("chat:message", message);
-    if (player.userId) void trackQuestEvent(player.userId, "chat_message");
   });
 
   socket.on("chat:whisper", (data) => {
@@ -587,17 +629,32 @@ io.on("connection", (socket) => {
     }
   });
 
-  // ── Shell game (Beach) ────────────────────────────────────────────────
-  // The minigame itself is entirely client-side; these two pings are only so
-  // quest progress has something authoritative to track.
-  socket.on("shell:play", () => {
+  // ── The Mine ──────────────────────────────────────────────────────────
+  // AFK nectar mining. The client only starts and stops a session; payouts and
+  // fatigue are run by lib/mining.js on the server's own clock.
+  socket.on("mine:start", async () => {
     const player = players.get(socket.id);
-    if (player?.userId) void trackQuestEvent(player.userId, "shell_play");
+    if (!player || player.map !== mining.MINE_MAP) return;
+    if (!player.userId) {
+      socket.emit("mine:error", { message: "Sign in to mine for nectar." });
+      return;
+    }
+    try {
+      await mining.start(player.userId, socket.id);
+    } catch (err) {
+      console.error("Failed to start mining:", err);
+      socket.emit("mine:error", { message: "Couldn't start mining." });
+    }
   });
 
-  socket.on("shell:win", () => {
+  socket.on("mine:stop", () => {
     const player = players.get(socket.id);
-    if (player?.userId) void trackQuestEvent(player.userId, "shell_win");
+    if (player?.userId) void mining.stop(player.userId);
+  });
+
+  socket.on("mine:sync", () => {
+    const player = players.get(socket.id);
+    if (player?.userId && player.map === mining.MINE_MAP) void mining.sendState(player.userId);
   });
 
   // ── Guestbook stickers ──────────────────────────────────────────────────
@@ -721,7 +778,6 @@ io.on("connection", (socket) => {
 
       // Broadcast to every client viewing this guestbook
       io.to(`guestbook:${profileUserId}`).emit("guestbook:stickerAdded", sticker);
-      void trackQuestEvent(player.userId, "guestbook_sticker");
     } catch (err) {
       console.error("guestbook:addSticker error:", err);
       socket.emit("guestbook:error", { message: "Failed to place sticker." });
@@ -777,6 +833,7 @@ io.on("connection", (socket) => {
 
     if (player) {
       if (player.userId) {
+        void mining.stop(player.userId, socket.id);
         online.remove(player.userId);
         const wasLastSocket = removeUserSocket(player.userId, socket.id);
         if (wasLastSocket) {
@@ -854,4 +911,5 @@ server.listen(PORT, () => {
   // Packs creator uploads into atlases. Set ATLAS_WORKER=off to run it as its
   // own process instead (`npm run worker`).
   if (process.env.ATLAS_WORKER !== "off") startAtlasWorker();
+  mining.startTicker();
 });

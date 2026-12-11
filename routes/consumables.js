@@ -1,8 +1,9 @@
 const express = require("express");
 const auth = require("../middleware/auth");
 const supabase = require("../lib/supabase");
-const { CATALOGUE, find, listConsumables, grantConsumable } = require("../lib/consumables");
+const { CATALOGUE, find, listConsumables, grantConsumable, spendConsumable } = require("../lib/consumables");
 const vials = require("../lib/vials");
+const mining = require("../lib/mining");
 
 const router = express.Router();
 
@@ -49,6 +50,58 @@ router.post("/purchase", auth, async (req, res) => {
     res.json({ success: true, gems: data.gems, owned, ...(lis ? { vial: { lis } } : {}) });
   } catch (err) {
     console.error("Consumable purchase error:", err);
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── POST /api/consumables/use ─────────────────────────────
+// Spends one of `id` for an item whose effect is applied on the server.
+// (The Name Change is spent by PATCH /api/auth/name instead, and the farm
+// buffs at sowing time.) Resolves to { success, owned, ...effect }.
+const USE_EFFECTS = {
+  // Clears every Mining Fatigue stack (lib/mining.js). Refused while there
+  // are none, so the potion is never wasted.
+  miner_tonic: {
+    check: async (userId) =>
+      (await mining.hasFatigue(userId)) ? null : "You don't have any Mining Fatigue to clear.",
+    apply: async (userId) => {
+      const state = await mining.clearFatigue(userId);
+      return state ? { mining: state } : null;
+    },
+  },
+};
+
+router.post("/use", auth, async (req, res) => {
+  try {
+    const item = find(req.body?.id);
+    const effect = item && USE_EFFECTS[item.id];
+    if (!effect) return res.status(400).json({ message: "That item can't be used like this." });
+
+    const refusal = await effect.check(req.userId);
+    if (refusal) return res.status(400).json({ message: refusal });
+
+    const remaining = await spendConsumable(req.userId, item.id);
+    if (remaining === null) {
+      return res.status(400).json({ message: `You don't have a ${item.name}.` });
+    }
+
+    let result;
+    try {
+      result = await effect.apply(req.userId);
+    } catch (err) {
+      await grantConsumable(req.userId, item.id).catch(() => {});
+      throw err;
+    }
+    // Lost a race (the last stack wore off in between) — give the potion back.
+    if (!result) {
+      await grantConsumable(req.userId, item.id).catch(() => {});
+      return res.status(400).json({ message: refusal || "There was nothing to clear." });
+    }
+
+    const owned = await listConsumables(req.userId);
+    res.json({ success: true, owned, ...result });
+  } catch (err) {
+    console.error("Consumable use error:", err);
     res.status(500).json({ message: "Server error." });
   }
 });

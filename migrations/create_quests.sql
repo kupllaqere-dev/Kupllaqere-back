@@ -1,120 +1,92 @@
 -- ============================================================
--- Daily quests
--- Run this in the Supabase SQL editor.
+-- Quests (admin editor)
+-- Run this in the Supabase SQL editor, after create_npcs.sql (and after
+-- drop_quest_system.sql if you had the earlier quest system). Safe to re-run.
 --
--- The quest catalogue itself (which 15 quests exist, their targets and XP)
--- lives in code — lib/quests.js — not in a table. These tables only hold each
--- player's progress on the day's 5 quests and which of those they've pinned.
+-- A quest is written in the admin Quests page:
+--   category        tutorial | daily | weekly | event
+--   start_npc_id    who gives the quest (null = no NPC: the quest just
+--                   shows in the quest list)
+--   end_npc_id      who you hand it in to (null = no NPC: the rewards are
+--                   claimed from the quest list)
+--   min_level       the level a player needs before it's offered
+--   objectives      what to do, in order. Each one is either a single task
+--                     { id, kind: "single", hint, type, description, amount, npc_id, npc_text }
+--                   or a chain of steps
+--                     { id, kind: "chain", hint, steps: [{ id, type, description, amount, npc_id, npc_text }, ...] }
+--                   that must all be done, in order, before the next objective
+--                   unlocks. `hint` is shown under the quest title in the
+--                   game's quest list while that objective is the current one.
+--                   A task can name an NPC to go to and what they say. `type`
+--                   is a free key for now; the game doesn't track any yet.
+--   start_text / start_accept / start_decline
+--                   what the starting NPC says when offering it (empty when
+--                   there's no starting NPC), and the
+--                   player's two answers (e.g. "I'll help!" / "Not now.")
+--   end_text / end_accept / end_decline
+--                   what the ending NPC says when you come back, and the
+--                   player's two answers (e.g. "Here you go!" / "Not yet.")
+--   portrait_url    picture behind the chat box in this quest's conversations
+--                   (null = the NPC's own conversation picture)
+--   chatbox_url     custom chat box artwork for this quest's conversations
 --
--- Which 5 of the 15 catalogue quests are "today's" is never stored either:
--- it's derived by seeding a PRNG with (userId, questDay), so every request —
--- from any device, any time that day — recomputes the exact same 5 without a
--- selection table or a race to write one. A progress row is created lazily,
--- upserted the first time that quest is read or ticks forward.
+-- quest_prerequisites: quests that must be completed before this one.
+-- The game doesn't read these tables yet.
 -- ============================================================
 
--- ── quest_progress ────────────────────────────────────────
--- One row per (player, day, quest). target and xp_reward are snapshotted from
--- the catalogue at creation time, so a later tuning change doesn't reach back
--- into a day already in progress.
-CREATE TABLE IF NOT EXISTS quest_progress (
-  user_id      UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
-  quest_day    DATE NOT NULL,
-  quest_key    TEXT NOT NULL,
-  progress     INTEGER NOT NULL DEFAULT 0,
-  target       INTEGER NOT NULL,
-  xp_reward    INTEGER NOT NULL,
-  completed_at TIMESTAMPTZ,
-  claimed_at   TIMESTAMPTZ,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (user_id, quest_day, quest_key)
-);
-
-CREATE INDEX IF NOT EXISTS quest_progress_user_day_idx ON quest_progress (user_id, quest_day);
-
--- ── quest_pins ────────────────────────────────────────────
--- Up to 3 quest keys a player has pinned to their HUD. Pins outlive the day
--- they were set on; if tomorrow's random 5 doesn't include a pinned key, the
--- client just doesn't render it — no cleanup needed here.
-CREATE TABLE IF NOT EXISTS quest_pins (
-  user_id   UUID NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
-  quest_key TEXT NOT NULL,
-  pinned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (user_id, quest_key)
-);
-
--- ── increment_quest_progress ──────────────────────────────
--- Atomically bumps one quest's progress (locked so two events landing at once
--- can't both read the same starting value) and reports whether this call was
--- the one that crossed the finish line.
-CREATE OR REPLACE FUNCTION increment_quest_progress(
-  p_user_id UUID,
-  p_quest_day DATE,
-  p_quest_key TEXT,
-  p_amount INTEGER
-) RETURNS TABLE (progress INTEGER, target INTEGER, completed BOOLEAN, newly_completed BOOLEAN) AS $$
-DECLARE
-  v_before INTEGER;
-  v_target INTEGER;
-  v_was_completed BOOLEAN;
+DO $$
 BEGIN
-  SELECT qp.progress, qp.target, (qp.completed_at IS NOT NULL)
-    INTO v_before, v_target, v_was_completed
-  FROM quest_progress qp
-  WHERE qp.user_id = p_user_id AND qp.quest_day = p_quest_day AND qp.quest_key = p_quest_key
-  FOR UPDATE;
-
-  IF NOT FOUND THEN
-    RETURN;
+  -- The earlier quest system used a different quests table.
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'quests' AND column_name = 'turn_in_npc_id'
+  ) THEN
+    RAISE EXCEPTION 'The old quests table is still there. Run migrations/drop_quest_system.sql first.';
   END IF;
+END $$;
 
-  UPDATE quest_progress qp
-  SET progress = LEAST(v_target, v_before + p_amount),
-      completed_at = CASE
-        WHEN v_was_completed THEN qp.completed_at
-        WHEN LEAST(v_target, v_before + p_amount) >= v_target THEN NOW()
-        ELSE NULL
-      END
-  WHERE qp.user_id = p_user_id AND qp.quest_day = p_quest_day AND qp.quest_key = p_quest_key;
+CREATE TABLE IF NOT EXISTS quests (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  category       TEXT NOT NULL CHECK (category IN ('tutorial', 'daily', 'weekly', 'event')),
+  title          TEXT NOT NULL CHECK (char_length(title) BETWEEN 1 AND 80),
+  start_npc_id   TEXT REFERENCES npcs(id) ON DELETE SET NULL,
+  end_npc_id     TEXT REFERENCES npcs(id) ON DELETE SET NULL,
+  min_level      INTEGER NOT NULL DEFAULT 1 CHECK (min_level BETWEEN 1 AND 999),
+  objectives     JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(objectives) = 'array'),
+  start_text     TEXT NOT NULL DEFAULT '' CHECK (char_length(start_text) <= 1000),
+  start_accept   TEXT NOT NULL DEFAULT '' CHECK (char_length(start_accept) <= 60),
+  start_decline  TEXT NOT NULL DEFAULT '' CHECK (char_length(start_decline) <= 60),
+  end_text       TEXT NOT NULL DEFAULT '' CHECK (char_length(end_text) <= 1000),
+  end_accept     TEXT NOT NULL DEFAULT '' CHECK (char_length(end_accept) <= 60),
+  end_decline    TEXT NOT NULL DEFAULT '' CHECK (char_length(end_decline) <= 60),
+  portrait_url   TEXT,
+  chatbox_url    TEXT,
+  is_active      BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
-  RETURN QUERY
-  SELECT qp.progress, qp.target, (qp.completed_at IS NOT NULL), (NOT v_was_completed AND qp.completed_at IS NOT NULL)
-  FROM quest_progress qp
-  WHERE qp.user_id = p_user_id AND qp.quest_day = p_quest_day AND qp.quest_key = p_quest_key;
+CREATE INDEX IF NOT EXISTS quests_category_idx ON quests (category, created_at);
+
+CREATE TABLE IF NOT EXISTS quest_prerequisites (
+  quest_id           UUID NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+  required_quest_id  UUID NOT NULL REFERENCES quests(id) ON DELETE CASCADE,
+  PRIMARY KEY (quest_id, required_quest_id),
+  CHECK (quest_id <> required_quest_id)
+);
+
+CREATE INDEX IF NOT EXISTS quest_prerequisites_required_idx ON quest_prerequisites (required_quest_id);
+
+CREATE OR REPLACE FUNCTION quests_touch_updated_at() RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at := NOW();
+  RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 
--- ── claim_quest ────────────────────────────────────────────
--- Atomically flips claimed_at, but only once — locked so a doubled click can't
--- both pass the "not yet claimed" check and pay out twice.
-CREATE OR REPLACE FUNCTION claim_quest(
-  p_user_id UUID,
-  p_quest_day DATE,
-  p_quest_key TEXT
-) RETURNS TABLE (ok BOOLEAN, xp_reward INTEGER) AS $$
-DECLARE
-  v_row quest_progress%ROWTYPE;
-BEGIN
-  SELECT * INTO v_row
-  FROM quest_progress
-  WHERE user_id = p_user_id AND quest_day = p_quest_day AND quest_key = p_quest_key
-  FOR UPDATE;
+DROP TRIGGER IF EXISTS quests_touch ON quests;
+CREATE TRIGGER quests_touch BEFORE UPDATE ON quests FOR EACH ROW EXECUTE FUNCTION quests_touch_updated_at();
 
-  IF NOT FOUND OR v_row.completed_at IS NULL OR v_row.claimed_at IS NOT NULL THEN
-    RETURN QUERY SELECT FALSE, 0;
-    RETURN;
-  END IF;
-
-  UPDATE quest_progress SET claimed_at = NOW()
-  WHERE user_id = p_user_id AND quest_day = p_quest_day AND quest_key = p_quest_key;
-
-  RETURN QUERY SELECT TRUE, v_row.xp_reward;
-END;
-$$ LANGUAGE plpgsql;
-
--- Row level security: the Express backend uses the service_role key, which
--- bypasses RLS, and nothing else touches these tables. Enabling RLS with no
--- policies keeps them closed to anon/authenticated clients, matching the rest
--- of the schema.
-ALTER TABLE quest_progress ENABLE ROW LEVEL SECURITY;
-ALTER TABLE quest_pins     ENABLE ROW LEVEL SECURITY;
+-- Only the backend (service_role, which bypasses RLS) reads or writes these.
+ALTER TABLE quests              ENABLE ROW LEVEL SECURITY;
+ALTER TABLE quest_prerequisites ENABLE ROW LEVEL SECURITY;

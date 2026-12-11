@@ -4,7 +4,6 @@ const supabase = require("../lib/supabase");
 const catalogue = require("../lib/giftCatalogue");
 const { sendSystemMail } = require("../lib/systemMail");
 const { emitToUser } = require("../lib/realtime");
-const { trackQuestEvent } = require("../lib/quests");
 const vials = require("../lib/vials");
 const { grantConsumable } = require("../lib/consumables");
 
@@ -122,7 +121,6 @@ router.post("/send", auth, async (req, res) => {
 
     emitToUser(recipientId, "gift:received", gift);
     if (data.membership) emitToUser(recipientId, "membership:updated", data.membership);
-    void trackQuestEvent(req.userId, "gift_send");
 
     const lis = await vials.recordSpend(supabase, grantConsumable, req.userId, "gems", product.price);
 
