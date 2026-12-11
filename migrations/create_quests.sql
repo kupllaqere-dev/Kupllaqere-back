@@ -17,8 +17,10 @@
 --                   that must all be done, in order, before the next objective
 --                   unlocks. `hint` is shown under the quest title in the
 --                   game's quest list while that objective is the current one.
---                   A task can name an NPC to go to and what they say. `type`
---                   is a free key for now; the game doesn't track any yet.
+--                   A task can name an NPC to go to and what they say, plus
+--                   npc_portrait_url / npc_chatbox_url pictures for that
+--                   conversation. `type` is a free key for now; the game
+--                   doesn't track any yet.
 --   start_text / start_accept / start_decline
 --                   what the starting NPC says when offering it (empty when
 --                   there's no starting NPC), and the
@@ -26,9 +28,11 @@
 --   end_text / end_accept / end_decline
 --                   what the ending NPC says when you come back, and the
 --                   player's two answers (e.g. "Here you go!" / "Not yet.")
---   portrait_url    picture behind the chat box in this quest's conversations
---                   (null = the NPC's own conversation picture)
---   chatbox_url     custom chat box artwork for this quest's conversations
+--   start_portrait_url / start_chatbox_url, end_portrait_url / end_chatbox_url
+--                   pictures for the starting / ending NPC's conversation:
+--                   one behind the chat box (null = the NPC's own conversation
+--                   picture) and artwork for the chat box itself (null = the
+--                   normal chat box). Only set while that NPC is.
 --
 -- quest_prerequisites: quests that must be completed before this one.
 -- The game doesn't read these tables yet.
@@ -59,12 +63,34 @@ CREATE TABLE IF NOT EXISTS quests (
   end_text       TEXT NOT NULL DEFAULT '' CHECK (char_length(end_text) <= 1000),
   end_accept     TEXT NOT NULL DEFAULT '' CHECK (char_length(end_accept) <= 60),
   end_decline    TEXT NOT NULL DEFAULT '' CHECK (char_length(end_decline) <= 60),
-  portrait_url   TEXT,
-  chatbox_url    TEXT,
+  start_portrait_url  TEXT,
+  start_chatbox_url   TEXT,
+  end_portrait_url    TEXT,
+  end_chatbox_url     TEXT,
   is_active      BOOLEAN NOT NULL DEFAULT FALSE,
   created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Pictures moved from one pair per quest to one pair per conversation.
+ALTER TABLE quests ADD COLUMN IF NOT EXISTS start_portrait_url TEXT;
+ALTER TABLE quests ADD COLUMN IF NOT EXISTS start_chatbox_url  TEXT;
+ALTER TABLE quests ADD COLUMN IF NOT EXISTS end_portrait_url   TEXT;
+ALTER TABLE quests ADD COLUMN IF NOT EXISTS end_chatbox_url    TEXT;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'quests' AND column_name = 'portrait_url'
+  ) THEN
+    -- The old quest-wide pictures go to the starting NPC's conversation.
+    EXECUTE 'UPDATE quests SET start_portrait_url = COALESCE(start_portrait_url, portrait_url),
+                                start_chatbox_url  = COALESCE(start_chatbox_url, chatbox_url)
+             WHERE start_npc_id IS NOT NULL';
+    ALTER TABLE quests DROP COLUMN portrait_url;
+    ALTER TABLE quests DROP COLUMN chatbox_url;
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS quests_category_idx ON quests (category, created_at);
 

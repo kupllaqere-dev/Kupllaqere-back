@@ -4,6 +4,7 @@ const supabase = require("../lib/supabase");
 const { uploadFile, deleteFiles } = require("../lib/storage");
 const { upload, checkImage, toWebp, storagePathOf: pathIn } = require("../lib/adminImages");
 const { normalizeQuest, findPrerequisiteCycle, UUID_RE } = require("../lib/quests");
+const { KINDS, listImages, carryImages, imageAt, imagePatch } = require("../lib/questImages");
 
 /**
  * Admin quest editor (mounted at /api/admin/quests).
@@ -12,10 +13,14 @@ const { normalizeQuest, findPrerequisiteCycle, UUID_RE } = require("../lib/quest
  *   POST   /                 create a quest
  *   PUT    /:id              update a quest
  *   DELETE /:id              remove a quest (and its pictures)
- *   POST   /:id/image/:slot  upload a PNG/WebP (field "image"), stored as WebP.
- *                            slot "portrait": picture behind the chat box in this quest's conversations
- *                            slot "chatbox":  custom chat box artwork for this quest's conversations
- *   DELETE /:id/image/:slot  clear that slot
+ *   POST   /:id/image/:target/:kind   upload a PNG/WebP (field "image"), stored as WebP,
+ *                                      for one conversation of the quest:
+ *                                        target "start" / "end"  the starting / ending NPC
+ *                                        target <task id>        an objective's or chain step's NPC
+ *                                        kind "portrait"  picture behind the chat box
+ *                                        kind "chatbox"   artwork for the chat box itself
+ *                                      (see lib/questImages.js)
+ *   DELETE /:id/image/:target/:kind   clear that picture
  *
  * Schema: migrations/create_quests.sql. The game doesn't read quests yet.
  */
@@ -27,13 +32,13 @@ const must = ({ data, error }) => {
   return data;
 };
 
-/** Which quests column each image slot is stored in, and how it's processed. */
-const SLOTS = {
-  portrait: { column: "portrait_url", trim: true, maxSide: 1200 },
-  chatbox: { column: "chatbox_url", trim: false, maxSide: 1800 },
-};
-
 const storagePathOf = (url) => pathIn(url, "quests");
+
+/** Deletes the stored files behind these picture URLs (best effort). */
+async function deleteImageFiles(urls) {
+  const paths = urls.map(storagePathOf).filter(Boolean);
+  if (paths.length) await deleteFiles(paths);
+}
 
 const MISSING_TABLE = "Failed to load quests. Has migrations/create_quests.sql been run?";
 
@@ -103,10 +108,15 @@ async function saveQuest(req, res, questId) {
 
   let quest;
   if (questId) {
-    quest = must(await supabase.from("quests").update(norm.value).eq("id", questId).select("*").maybeSingle());
-    if (!quest) return res.status(404).json({ message: "That quest doesn't exist anymore." });
+    const old = must(await supabase.from("quests").select("*").eq("id", questId).maybeSingle());
+    if (!old) return res.status(404).json({ message: "That quest doesn't exist anymore." });
+    // Pictures stay with their conversations; ones whose NPC is gone are dropped.
+    const value = carryImages(old, norm.value);
+    quest = must(await supabase.from("quests").update(value).eq("id", questId).select("*").single());
+    const kept = new Set(listImages(quest).map((i) => i.url));
+    await deleteImageFiles(listImages(old).map((i) => i.url).filter((url) => !kept.has(url)));
   } else {
-    quest = must(await supabase.from("quests").insert(norm.value).select("*").single());
+    quest = must(await supabase.from("quests").insert(carryImages(null, norm.value)).select("*").single());
   }
   await savePrerequisites(quest.id, norm.prerequisites);
   console.log(`Admin ${req.userId} ${questId ? "saved" : "created"} quest ${quest.id} (${quest.title})`);
@@ -138,8 +148,7 @@ router.delete("/:id", async (req, res) => {
     const existing = must(await supabase.from("quests").select("*").eq("id", req.params.id).maybeSingle());
     if (!existing) return res.status(404).json({ message: "Quest not found." });
     must(await supabase.from("quests").delete().eq("id", req.params.id));
-    const oldPaths = Object.values(SLOTS).map(({ column }) => storagePathOf(existing[column])).filter(Boolean);
-    if (oldPaths.length) await deleteFiles(oldPaths);
+    await deleteImageFiles(listImages(existing).map((i) => i.url));
     console.log(`Admin ${req.userId} deleted quest ${req.params.id} (${existing.title})`);
     res.json({ success: true });
   } catch (err) {
@@ -148,24 +157,25 @@ router.delete("/:id", async (req, res) => {
   }
 });
 
-router.post("/:id/image/:slot", upload.single("image"), async (req, res) => {
-  const id = String(req.params.id);
-  const slot = SLOTS[req.params.slot];
-  if (!slot) return res.status(400).json({ message: "Unknown image slot." });
+const TARGET_RE = /^[A-Za-z0-9_-]{1,40}$/;
+
+router.post("/:id/image/:target/:kind", upload.single("image"), async (req, res) => {
+  const { id, target, kind } = req.params;
+  if (!KINDS[kind] || !TARGET_RE.test(target)) return res.status(400).json({ message: "Unknown picture slot." });
   if (!UUID_RE.test(id)) return res.status(400).json({ message: "Save the quest first." });
   const badFile = checkImage(req.file);
   if (badFile) return res.status(400).json({ message: badFile });
 
   try {
-    const existing = must(await supabase.from("quests").select(`id, ${slot.column}`).eq("id", id).maybeSingle());
+    const existing = must(await supabase.from("quests").select("*").eq("id", id).maybeSingle());
     if (!existing) return res.status(404).json({ message: "Save the quest first, then add its pictures." });
+    const before = imageAt(existing, target, kind);
+    if (before === undefined) return res.status(400).json({ message: "Pick an NPC for that conversation and save, then add its pictures." });
 
-    const webp = await toWebp(req.file.buffer, { trim: slot.trim, maxSide: slot.maxSide });
-    const url = await uploadFile(`quests/${id}-${req.params.slot}-${Date.now()}.webp`, webp, "image/webp");
-    const quest = must(await supabase.from("quests").update({ [slot.column]: url }).eq("id", id).select("*").single());
-
-    const oldPath = storagePathOf(existing[slot.column]);
-    if (oldPath) await deleteFiles([oldPath]);
+    const webp = await toWebp(req.file.buffer, KINDS[kind]);
+    const url = await uploadFile(`quests/${id}-${target}-${kind}-${Date.now()}.webp`, webp, "image/webp");
+    const quest = must(await supabase.from("quests").update(imagePatch(existing, target, kind, url)).eq("id", id).select("*").single());
+    if (before) await deleteImageFiles([before]);
     res.json({ quest });
   } catch (err) {
     console.error("Admin: failed to upload quest image:", err);
@@ -173,16 +183,17 @@ router.post("/:id/image/:slot", upload.single("image"), async (req, res) => {
   }
 });
 
-router.delete("/:id/image/:slot", async (req, res) => {
-  const slot = SLOTS[req.params.slot];
-  if (!slot) return res.status(400).json({ message: "Unknown image slot." });
-  if (!UUID_RE.test(req.params.id)) return res.status(404).json({ message: "Quest not found." });
+router.delete("/:id/image/:target/:kind", async (req, res) => {
+  const { id, target, kind } = req.params;
+  if (!KINDS[kind] || !TARGET_RE.test(target)) return res.status(400).json({ message: "Unknown picture slot." });
+  if (!UUID_RE.test(id)) return res.status(404).json({ message: "Quest not found." });
   try {
-    const existing = must(await supabase.from("quests").select(slot.column).eq("id", req.params.id).maybeSingle());
+    const existing = must(await supabase.from("quests").select("*").eq("id", id).maybeSingle());
     if (!existing) return res.status(404).json({ message: "Quest not found." });
-    const quest = must(await supabase.from("quests").update({ [slot.column]: null }).eq("id", req.params.id).select("*").single());
-    const oldPath = storagePathOf(existing[slot.column]);
-    if (oldPath) await deleteFiles([oldPath]);
+    const before = imageAt(existing, target, kind);
+    if (!before) return res.json({ quest: existing });
+    const quest = must(await supabase.from("quests").update(imagePatch(existing, target, kind, null)).eq("id", id).select("*").single());
+    await deleteImageFiles([before]);
     res.json({ quest });
   } catch (err) {
     console.error("Admin: failed to remove quest image:", err);

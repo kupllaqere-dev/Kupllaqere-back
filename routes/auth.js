@@ -1,6 +1,7 @@
 const express = require("express");
 const rateLimit = require("express-rate-limit");
 const supabase = require("../lib/supabase");
+const { createSessionClient } = require("../lib/supabase");
 const auth = require("../middleware/auth");
 
 const { xpForLevel, xpPercent, MAX_LEVEL } = require("../lib/xp");
@@ -105,7 +106,7 @@ router.post("/register", registerLimiter, async (req, res) => {
       return res.status(400).json({ message: "Password must be at least 6 characters." });
     }
 
-    const { data, error } = await supabase.auth.signUp({
+    const { data, error } = await createSessionClient().auth.signUp({
       email: email.toLowerCase(),
       password,
       options: { emailRedirectTo: authCallbackUrl(req, "signup") },
@@ -146,7 +147,7 @@ router.post("/login", loginLimiter, async (req, res) => {
       return res.status(400).json({ message: "Email and password are required." });
     }
 
-    const { data: { session }, error } = await supabase.auth.signInWithPassword({
+    const { data: { session }, error } = await createSessionClient().auth.signInWithPassword({
       email: email.toLowerCase(),
       password,
     });
@@ -160,6 +161,32 @@ router.post("/login", loginLimiter, async (req, res) => {
     if (profileError || !profile) return res.status(404).json({ message: "Profile not found." });
 
     res.json({ user: toPublic(profile), token: session.access_token, refreshToken: session.refresh_token });
+  } catch (err) {
+    res.status(500).json({ message: "Server error." });
+  }
+});
+
+// ── Refresh ───────────────────────────────────────────────
+// For clients without their own Supabase client (the admin panel): trades a
+// refresh token for a new session. Refresh tokens are single-use, so the
+// caller must store the refreshToken returned here in place of the old one.
+const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { message: "Too many refresh attempts. Try again later." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+router.post("/refresh", refreshLimiter, async (req, res) => {
+  try {
+    const { refreshToken } = req.body;
+    if (!refreshToken || typeof refreshToken !== "string") {
+      return res.status(400).json({ message: "Refresh token is required." });
+    }
+    const { data, error } = await createSessionClient().auth.refreshSession({ refresh_token: refreshToken });
+    if (error || !data?.session) return res.status(401).json({ message: "Session expired." });
+    res.json({ token: data.session.access_token, refreshToken: data.session.refresh_token });
   } catch (err) {
     res.status(500).json({ message: "Server error." });
   }
