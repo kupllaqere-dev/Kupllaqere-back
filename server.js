@@ -21,6 +21,8 @@ const consumableRoutes = require("./routes/consumables");
 const farmRoutes = require("./routes/farm");
 const npcRoutes = require("./routes/npcs");
 const adminNpcRoutes = require("./routes/adminNpcs");
+const mapRoutes = require("./routes/maps");
+const adminMapRoutes = require("./routes/adminMaps");
 const adminQuestRoutes = require("./routes/adminQuests");
 const devRoutes = require("./routes/dev");
 const { router: guestbookStickerRoutes, VALID_ASSET_IDS: STICKER_ASSET_IDS, MAX_STICKERS } = require("./routes/guestbook-stickers");
@@ -285,6 +287,7 @@ async function resolveChessDraw(socketIdA, socketIdB) {
 // the same seeds, and only the first to click one gets it.
 const seedSpawner = new SeedSpawner(io, {
   room: mapRoom(SEED_MAP),
+  mapId: SEED_MAP,
   isOccupied: () => playersInMap(SEED_MAP).length > 0,
 }).start();
 
@@ -334,6 +337,7 @@ app.use("/api/mail", mailRoutes);
 app.use("/api/system-mail", systemMailRoutes);
 // Mounted before the generic /api/admin router so its paths aren't shadowed.
 app.use("/api/admin/npcs", adminNpcRoutes);
+app.use("/api/admin/maps", adminMapRoutes);
 app.use("/api/admin/quests", adminQuestRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/creator", creatorRoutes);
@@ -344,6 +348,7 @@ app.use("/api/seeds", seedRoutes);
 app.use("/api/consumables", consumableRoutes);
 app.use("/api/farm", farmRoutes);
 app.use("/api/npcs", npcRoutes);
+app.use("/api/maps", mapRoutes);
 app.use("/api/dev", devRoutes);
 app.use("/api/guestbook-stickers", guestbookStickerRoutes);
 app.use("/api/platform/forum", platformForumRoutes);
